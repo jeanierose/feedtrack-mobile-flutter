@@ -8,6 +8,7 @@ class AppTheme {
   static const Color yellowGreen = Color(0xFF99CC33);
   static const Color platinum = Color(0xFFF3F4F6);
   static const Color white = Color(0xFFFFFFFF);
+  static const Color mutedSurface = Color(0xFFEEF1F2);
 
   static ThemeData lightTheme = ThemeData(
     useMaterial3: true,
@@ -33,9 +34,7 @@ class AppTheme {
       elevation: 1,
       margin: EdgeInsets.zero,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.all(
-          Radius.circular(16),
-        ),
+        borderRadius: BorderRadius.all(Radius.circular(16)),
       ),
     ),
 
@@ -55,10 +54,7 @@ class AppTheme {
 
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(12),
-        borderSide: const BorderSide(
-          color: seaGreen,
-          width: 1.5,
-        ),
+        borderSide: const BorderSide(color: seaGreen, width: 1.5),
       ),
     ),
 
@@ -66,20 +62,13 @@ class AppTheme {
       style: ElevatedButton.styleFrom(
         backgroundColor: seaGreen,
         foregroundColor: white,
-        minimumSize: const Size(
-          double.infinity,
-          52,
-        ),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-        ),
+        minimumSize: const Size(double.infinity, 52),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       ),
     ),
 
     textButtonTheme: TextButtonThemeData(
-      style: TextButton.styleFrom(
-        foregroundColor: seaGreen,
-      ),
+      style: TextButton.styleFrom(foregroundColor: seaGreen),
     ),
   );
 }

@@ -1,4 +1,21 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../app/feed_assets.dart';
+import '../../app/theme.dart';
+import '../../models/feed_formula.dart';
+import '../../models/feed_product.dart';
+import '../../models/inventory_item.dart';
+import '../../models/load_status.dart';
+import '../../models/order_summary.dart';
+import '../../models/transaction_requests.dart';
+import '../../providers/auth_provider.dart';
+import '../../providers/dashboard_provider.dart';
+import '../../providers/feed_provider.dart';
+import '../../providers/inventory_provider.dart';
+import '../../providers/order_provider.dart';
+import '../../providers/production_batch_provider.dart';
+import '../../services/feed_formula_service.dart';
 
 class ProductionDashboardScreen extends StatefulWidget {
   const ProductionDashboardScreen({super.key});
@@ -8,72 +25,8 @@ class ProductionDashboardScreen extends StatefulWidget {
       _ProductionDashboardScreenState();
 }
 
-class _ProductionDashboardScreenState
-    extends State<ProductionDashboardScreen> {
+class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
   int _activeTabIndex = 1; // Default to 'entry' tab index (1)
-
-  // Dummy Feed Items for Batch Entry
-  final List<Map<String, dynamic>> _feeds = [
-    {
-      'id': '1',
-      'name': 'Broiler Starter Feed',
-      'category': 'Poultry',
-      'unit': 'kg',
-      'price': 1250.00,
-    },
-    {
-      'id': '2',
-      'name': 'Swine Grower Pellets',
-      'category': 'Swine',
-      'unit': 'sacks',
-      'price': 1480.00,
-    },
-    {
-      'id': '3',
-      'name': 'Layer Concentrate',
-      'category': 'Poultry',
-      'unit': 'kg',
-      'price': 1100.00,
-    },
-    {
-      'id': '4',
-      'name': 'Cattle Fattening Feed',
-      'category': 'Ruminant',
-      'unit': 'sacks',
-      'price': 1350.00,
-    },
-  ];
-
-  // Dummy Orders List
-  final List<Map<String, dynamic>> _orders = [
-    {
-      'id': 'ORD-101',
-      'orderNumber': 'PO-2026-001',
-      'customerName': 'AgriFarm Co.',
-      'feedName': 'Broiler Starter Feed',
-      'quantity': 20,
-      'unit': 'sacks',
-      'status': 'Pending',
-    },
-    {
-      'id': 'ORD-102',
-      'orderNumber': 'PO-2026-002',
-      'customerName': 'San Jose Livestock',
-      'feedName': 'Swine Grower Pellets',
-      'quantity': 500,
-      'unit': 'kg',
-      'status': 'Preparing',
-    },
-    {
-      'id': 'ORD-103',
-      'orderNumber': 'PO-2026-003',
-      'customerName': 'Green Valley Feeds',
-      'feedName': 'Layer Concentrate',
-      'quantity': 15,
-      'unit': 'sacks',
-      'status': 'Ready for Dispatch',
-    },
-  ];
 
   // Dummy Batch Records
   final List<Map<String, dynamic>> _batchRecords = [
@@ -102,14 +55,98 @@ class _ProductionDashboardScreenState
   String _batchUnit = 'kg';
   bool _isComputed = false;
   Map<String, dynamic>? _selectedFeedForBatch;
+  bool _showLowStockOnly = false;
+  final FeedFormulaService _formulaService = FeedFormulaService();
 
   String _selectedOrderStatus = 'Pending';
   Map<String, dynamic>? _selectedOrderForModal;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+
+      final feedProvider = context.read<FeedProvider>();
+      if (feedProvider.status == LoadStatus.initial) {
+        feedProvider.loadFeeds();
+      }
+
+      final orderProvider = context.read<OrderProvider>();
+      if (orderProvider.status == LoadStatus.initial) {
+        orderProvider.loadOrders();
+      }
+
+      final inventoryProvider = context.read<InventoryProvider>();
+      if (inventoryProvider.alertStatus == LoadStatus.initial) {
+        inventoryProvider.loadCriticalAlerts();
+      }
+      if (inventoryProvider.inventoryStatus == LoadStatus.initial) {
+        inventoryProvider.loadInventory();
+      }
+
+      final dashboardProvider = context.read<DashboardProvider>();
+      if (dashboardProvider.productionStatus == LoadStatus.initial) {
+        dashboardProvider.loadProductionSummary();
+      }
+    });
+  }
+
+  @override
   void dispose() {
     _batchQuantityController.dispose();
     super.dispose();
+  }
+
+  List<Map<String, dynamic>> _feedMaps(FeedProvider feedProvider) {
+    if (feedProvider.status != LoadStatus.success) {
+      return const [];
+    }
+
+    return feedProvider.feeds.map(_feedMap).toList(growable: false);
+  }
+
+  Map<String, dynamic> _feedMap(FeedProduct feed) {
+    return {
+      'id': feed.id.toString(),
+      'name': feed.name,
+      'category': feed.category ?? 'Other',
+      'unit': feed.unit ?? 'kg',
+      'price': feed.price ?? 0,
+    };
+  }
+
+  List<Map<String, dynamic>> _orderMaps(OrderProvider orderProvider) {
+    if (orderProvider.status != LoadStatus.success) {
+      return const [];
+    }
+
+    return orderProvider.orders.map(_orderMap).toList(growable: false);
+  }
+
+  Map<String, dynamic> _orderMap(OrderSummary order) {
+    final firstItem = order.items.isEmpty ? null : order.items.first;
+
+    return {
+      'id': order.id.toString(),
+      'orderNumber': order.orderNumber.isEmpty
+          ? '#${order.id}'
+          : order.orderNumber,
+      'customerName': order.customerName,
+      'feedName': firstItem?.feedName ?? 'Feed order',
+      'quantity': firstItem?.quantity ?? 0,
+      'unit': 'sacks',
+      'status': _displayOrderStatus(order.orderStatus),
+    };
+  }
+
+  String _displayOrderStatus(String status) {
+    return switch (status) {
+      'approved' => 'Pending',
+      'completed' => 'Delivered',
+      '' => 'Pending',
+      _ => status[0].toUpperCase() + status.substring(1),
+    };
   }
 
   void _openBatchModal(Map<String, dynamic> feed) {
@@ -119,6 +156,10 @@ class _ProductionDashboardScreenState
       _batchUnit = 'kg';
       _isComputed = false;
     });
+
+    final formulaFuture = _formulaService.getFormula(
+      int.parse(feed['id'].toString()),
+    );
 
     showModalBottomSheet(
       context: context,
@@ -172,7 +213,9 @@ class _ProductionDashboardScreenState
                         hintText: '0',
                         border: OutlineInputBorder(),
                         contentPadding: EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 14),
+                          horizontal: 12,
+                          vertical: 14,
+                        ),
                       ),
                     ),
                     const SizedBox(height: 12),
@@ -182,7 +225,9 @@ class _ProductionDashboardScreenState
                         labelText: 'Unit',
                         border: OutlineInputBorder(),
                         contentPadding: EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 14),
+                          horizontal: 12,
+                          vertical: 14,
+                        ),
                       ),
                       items: const [
                         DropdownMenuItem(value: 'kg', child: Text('kg')),
@@ -210,54 +255,27 @@ class _ProductionDashboardScreenState
                     ),
                     if (_isComputed && totalKg > 0) ...[
                       const SizedBox(height: 16),
-                      Container(
-                        padding: const EdgeInsets.all(14),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF5F5F5),
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: const Color(0xFFE0E0E0)),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Total production: ${totalKg.toStringAsFixed(0)} kg',
-                              style: const TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w800,
-                                color: Color(0xFF212121),
+                      FutureBuilder<FeedFormula>(
+                        future: formulaFuture,
+                        builder: (context, snapshot) {
+                          if (snapshot.connectionState ==
+                              ConnectionState.waiting) {
+                            return const Center(
+                              child: Padding(
+                                padding: EdgeInsets.all(16),
+                                child: CircularProgressIndicator(),
                               ),
-                            ),
-                            const SizedBox(height: 8),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                const Text('Yellow Corn',
-                                    style: TextStyle(
-                                        fontWeight: FontWeight.w700)),
-                                Text(
-                                    '${(totalKg * 0.55).toStringAsFixed(1)} kg',
-                                    style: const TextStyle(
-                                        color: Color(0xFF1B5E20),
-                                        fontWeight: FontWeight.w800)),
-                              ],
-                            ),
-                            const SizedBox(height: 4),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                const Text('Soybean Meal',
-                                    style: TextStyle(
-                                        fontWeight: FontWeight.w700)),
-                                Text(
-                                    '${(totalKg * 0.30).toStringAsFixed(1)} kg',
-                                    style: const TextStyle(
-                                        color: Color(0xFF1B5E20),
-                                        fontWeight: FontWeight.w800)),
-                              ],
-                            ),
-                          ],
-                        ),
+                            );
+                          }
+
+                          if (snapshot.hasError || !snapshot.hasData) {
+                            return _buildInlineMessage(
+                              'Unable to load this feed formulation.',
+                            );
+                          }
+
+                          return _buildFormulaPreview(snapshot.data!, totalKg);
+                        },
                       ),
                     ],
                     const SizedBox(height: 20),
@@ -266,8 +284,10 @@ class _ProductionDashboardScreenState
                       children: [
                         TextButton(
                           onPressed: () => Navigator.pop(context),
-                          child: const Text('Close',
-                              style: TextStyle(color: Color(0xFF757575))),
+                          child: const Text(
+                            'Close',
+                            style: TextStyle(color: Color(0xFF757575)),
+                          ),
                         ),
                         ElevatedButton(
                           style: ElevatedButton.styleFrom(
@@ -275,29 +295,80 @@ class _ProductionDashboardScreenState
                             foregroundColor: Colors.white,
                           ),
                           onPressed: _isComputed
-                              ? () {
-                                  setState(() {
-                                    _batchRecords.insert(0, {
-                                      'id':
-                                          'BATCH-${_batchRecords.length + 1}',
-                                      'feedName':
-                                          _selectedFeedForBatch!['name'],
-                                      'quantity': double.tryParse(
-                                              _batchQuantityController.text) ??
-                                          0,
-                                      'unit': _batchUnit,
-                                      'totalKg': totalKg,
-                                      'persisted': true,
-                                      'formulationSource': 'api',
+                              ? () async {
+                                  final quantity =
+                                      double.tryParse(
+                                        _batchQuantityController.text,
+                                      ) ??
+                                      0;
+                                  final request = ProductionBatchRequest(
+                                    feedId: int.parse(feed['id'].toString()),
+                                    batchDate: DateTime.now(),
+                                    quantity: quantity,
+                                    unit: _batchUnit == 'sacks'
+                                        ? ProductionBatchUnit.sacks
+                                        : ProductionBatchUnit.kilograms,
+                                  );
+                                  final batchProvider = this.context
+                                      .read<ProductionBatchProvider>();
+                                  final dashboardProvider = this.context
+                                      .read<DashboardProvider>();
+                                  final inventoryProvider = this.context
+                                      .read<InventoryProvider>();
+                                  final navigator = Navigator.of(context);
+                                  final messenger = ScaffoldMessenger.of(
+                                    this.context,
+                                  );
+
+                                  try {
+                                    final formula = await formulaFuture;
+                                    final shortage = _formulaShortage(
+                                      formula,
+                                      totalKg,
+                                    );
+                                    if (shortage != null) {
+                                      messenger.showSnackBar(
+                                        SnackBar(content: Text(shortage)),
+                                      );
+                                      return;
+                                    }
+
+                                    final batchId = await batchProvider
+                                        .createBatch(request);
+                                    await dashboardProvider
+                                        .loadProductionSummary();
+                                    await inventoryProvider
+                                        .loadCriticalAlerts();
+                                    if (!mounted) return;
+                                    setState(() {
+                                      _batchRecords.insert(0, {
+                                        'id': 'BATCH-$batchId',
+                                        'feedName':
+                                            _selectedFeedForBatch!['name'],
+                                        'quantity': quantity,
+                                        'unit': _batchUnit,
+                                        'totalKg': totalKg,
+                                        'persisted': true,
+                                        'formulationSource': 'api',
+                                      });
                                     });
-                                  });
-                                  Navigator.pop(context);
+                                    navigator.pop();
+                                  } catch (_) {
+                                    if (!mounted) return;
+                                    messenger.showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          batchProvider.error ?? 'Unable to save production batch.',
+                                        ),
+                                      ),
+                                    );
+                                  }
                                 }
                               : null,
                           child: const Text('Confirm and save'),
                         ),
                       ],
-                    )
+                    ),
                   ],
                 ),
               ),
@@ -325,7 +396,7 @@ class _ProductionDashboardScreenState
               'Preparing',
               'Ready for Dispatch',
               'Delivered',
-              'Cancelled'
+              'Cancelled',
             ];
 
             return Container(
@@ -365,7 +436,9 @@ class _ProductionDashboardScreenState
                         selected: isActive,
                         selectedColor: const Color(0xFF1B5E20),
                         labelStyle: TextStyle(
-                          color: isActive ? Colors.white : const Color(0xFF1B5E20),
+                          color: isActive
+                              ? Colors.white
+                              : const Color(0xFF1B5E20),
                           fontWeight: FontWeight.w800,
                           fontSize: 12,
                         ),
@@ -385,19 +458,49 @@ class _ProductionDashboardScreenState
                     children: [
                       TextButton(
                         onPressed: () => Navigator.pop(context),
-                        child: const Text('Close',
-                            style: TextStyle(color: Color(0xFF757575))),
+                        child: const Text(
+                          'Close',
+                          style: TextStyle(color: Color(0xFF757575)),
+                        ),
                       ),
                       ElevatedButton(
                         style: ElevatedButton.styleFrom(
                           backgroundColor: const Color(0xFF1B5E20),
                           foregroundColor: Colors.white,
                         ),
-                        onPressed: () {
-                          setState(() {
-                            order['status'] = _selectedOrderStatus;
-                          });
-                          Navigator.pop(context);
+                        onPressed: () async {
+                          final completed =
+                              _selectedOrderStatus == 'Delivered' ||
+                              _selectedOrderStatus == 'Completed';
+                          final orderProvider = this.context
+                              .read<OrderProvider>();
+                          final navigator = Navigator.of(context);
+                          final messenger = ScaffoldMessenger.of(this.context);
+
+                          try {
+                            await orderProvider.updateDeliveryStatus(
+                              orderId: int.parse(order['id'].toString()),
+                              completed: completed,
+                            );
+                            await orderProvider.loadOrders();
+                            if (!mounted) return;
+                            setState(() {
+                              order['status'] = completed
+                                  ? 'Delivered'
+                                  : 'Pending';
+                            });
+                            navigator.pop();
+                          } catch (_) {
+                            if (!mounted) return;
+                            messenger.showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  orderProvider.actionError ??
+                                      'Unable to update delivery status.',
+                                ),
+                              ),
+                            );
+                          }
                         },
                         child: const Text('Save status'),
                       ),
@@ -412,11 +515,97 @@ class _ProductionDashboardScreenState
     );
   }
 
+  String? _formulaShortage(FeedFormula formula, double totalKg) {
+    for (final item in formula.items) {
+      final required = item.requiredQuantityFor(
+        totalKg,
+        baseQuantity: formula.baseQuantity,
+      );
+      if (required > item.currentStock) {
+        return 'Insufficient ${item.materialName}. Required ${required.toStringAsFixed(1)} ${item.unit ?? 'kg'}, available ${item.currentStock.toStringAsFixed(1)} ${item.unit ?? 'kg'}.';
+      }
+    }
+
+    return null;
+  }
+
+  Widget _buildFormulaPreview(FeedFormula formula, double totalKg) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppTheme.mutedSurface,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppTheme.yellowGreen.withValues(alpha: 0.5)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Formula for ${formula.feedName}',
+            style: const TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w900,
+              color: AppTheme.darkTeal,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Total production: ${totalKg.toStringAsFixed(0)} kg',
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: AppTheme.darkTeal,
+            ),
+          ),
+          const SizedBox(height: 10),
+          ...formula.items.map((item) {
+            final required = item.requiredQuantityFor(
+              totalKg,
+              baseQuantity: formula.baseQuantity,
+            );
+            final isShort = required > item.currentStock;
+
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      item.materialName,
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  Text(
+                    '${required.toStringAsFixed(1)} ${item.unit ?? 'kg'}',
+                    style: TextStyle(
+                      color: isShort ? Colors.red.shade700 : AppTheme.seaGreen,
+                      fontWeight: FontWeight.w900,
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }),
+        ],
+      ),
+    );
+  }
+
   // --- Views ---
 
   Widget _buildHomeView() {
-    final double totalProduced =
-        _batchRecords.fold(0, (sum, item) => sum + (item['totalKg'] as double));
+    final dashboardProvider = context.watch<DashboardProvider>();
+    final orderProvider = context.watch<OrderProvider>();
+    final inventoryProvider = context.watch<InventoryProvider>();
+    final summary = dashboardProvider.productionSummary;
+    final totalProduced =
+        summary?.feedProduced ??
+        _batchRecords.fold<double>(
+          0,
+          (sum, item) => sum + ((item['totalKg'] as num).toDouble()),
+        );
+    final orderCount =
+        summary?.pendingOrders ?? _orderMaps(orderProvider).length;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -443,7 +632,7 @@ class _ProductionDashboardScreenState
             Expanded(
               child: _buildSummaryCard(
                 'Orders',
-                '${_orders.length}',
+                '$orderCount',
                 const Color(0xFF0288D1),
               ),
             ),
@@ -480,57 +669,15 @@ class _ProductionDashboardScreenState
           ),
         ),
         const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(8),
-            border: const Border(
-              left: BorderSide(color: Colors.red, width: 4),
-              top: BorderSide(color: Color(0xFFE0E0E0)),
-              right: BorderSide(color: Color(0xFFE0E0E0)),
-              bottom: BorderSide(color: Color(0xFFE0E0E0)),
-            ),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: const [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Yellow Corn Kernel',
-                    style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w900,
-                        color: Color(0xFF212121)),
-                  ),
-                  SizedBox(height: 2),
-                  Text(
-                    'Current stock: 8 sacks',
-                    style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFF757575)),
-                  ),
-                ],
-              ),
-              Text(
-                'CRITICAL',
-                style: TextStyle(
-                  color: Colors.red,
-                  fontWeight: FontWeight.w800,
-                  fontSize: 12,
-                ),
-              )
-            ],
-          ),
-        ),
+        _buildCriticalAlerts(inventoryProvider),
       ],
     );
   }
 
   Widget _buildEntryView() {
+    final feedProvider = context.watch<FeedProvider>();
+    final feeds = _feedMaps(feedProvider);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -545,85 +692,91 @@ class _ProductionDashboardScreenState
         const SizedBox(height: 4),
         const Text(
           'Select a feed product, enter the batch quantity, and compute the raw materials needed from its formulation.',
-          style: TextStyle(
-            fontSize: 13,
-            color: Color(0xFF757575),
-            height: 1.4,
-          ),
+          style: TextStyle(fontSize: 13, color: Color(0xFF757575), height: 1.4),
         ),
         const SizedBox(height: 16),
-        GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 2,
-            crossAxisSpacing: 12,
-            mainAxisSpacing: 12,
-            childAspectRatio: 0.9,
+        if (feedProvider.status == LoadStatus.loading)
+          const Center(child: CircularProgressIndicator())
+        else if (feedProvider.status == LoadStatus.error)
+          _buildInlineMessage(feedProvider.error ?? 'Unable to load feeds.')
+        else if (feeds.isEmpty)
+          _buildInlineMessage('No feed products available.')
+        else
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 2,
+              crossAxisSpacing: 12,
+              mainAxisSpacing: 12,
+              childAspectRatio: 0.9,
+            ),
+            itemCount: feeds.length,
+            itemBuilder: (context, index) {
+              final feed = feeds[index];
+              return InkWell(
+                onTap: () => _openBatchModal(feed),
+                borderRadius: BorderRadius.circular(12),
+                child: Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFE0E0E0)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Container(
+                        width: 44,
+                        height: 44,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF5F5F5),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.all(6),
+                          child: Image.asset(
+                            FeedAssets.animalForCategory(feed['category']),
+                            fit: BoxFit.contain,
+                          ),
+                        ),
+                      ),
+                      const Spacer(),
+                      Text(
+                        feed['name'],
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w900,
+                          color: Color(0xFF212121),
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        feed['category'].toString().toUpperCase(),
+                        style: const TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF757575),
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'PHP ${(feed['price'] as num).toStringAsFixed(2)}',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFF1B5E20),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
           ),
-          itemCount: _feeds.length,
-          itemBuilder: (context, index) {
-            final feed = _feeds[index];
-            return InkWell(
-              onTap: () => _openBatchModal(feed),
-              borderRadius: BorderRadius.circular(12),
-              child: Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: const Color(0xFFE0E0E0)),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Container(
-                      width: 44,
-                      height: 44,
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF5F5F5),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: const Icon(
-                        Icons.grass,
-                        color: Color(0xFF1B5E20),
-                      ),
-                    ),
-                    const Spacer(),
-                    Text(
-                      feed['name'],
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w900,
-                        color: Color(0xFF212121),
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      feed['category'].toString().toUpperCase(),
-                      style: const TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFF757575),
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'PHP ${feed['price'].toStringAsFixed(2)}',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w800,
-                        color: Color(0xFF1B5E20),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        ),
         const SizedBox(height: 24),
         const Text(
           'Recent Production Batches',
@@ -691,6 +844,9 @@ class _ProductionDashboardScreenState
   }
 
   Widget _buildOrdersView() {
+    final orderProvider = context.watch<OrderProvider>();
+    final orders = _orderMaps(orderProvider);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -705,23 +861,153 @@ class _ProductionDashboardScreenState
         const SizedBox(height: 4),
         const Text(
           'Orders loaded from the FeedTrack delivery queue.',
-          style: TextStyle(
-            fontSize: 13,
-            color: Color(0xFF757575),
-          ),
+          style: TextStyle(fontSize: 13, color: Color(0xFF757575)),
         ),
         const SizedBox(height: 16),
-        ListView.separated(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          itemCount: _orders.length,
-          separatorBuilder: (_, _) => const SizedBox(height: 10),
-          itemBuilder: (context, index) {
-            final order = _orders[index];
-            return InkWell(
-              onTap: () => _openOrderModal(order),
-              borderRadius: BorderRadius.circular(8),
-              child: Container(
+        if (orderProvider.status == LoadStatus.loading)
+          const Center(child: CircularProgressIndicator())
+        else if (orderProvider.status == LoadStatus.error)
+          _buildInlineMessage(orderProvider.error ?? 'Unable to load orders.')
+        else if (orders.isEmpty)
+          _buildInlineMessage('No orders in the queue.')
+        else
+          ListView.separated(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            itemCount: orders.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 10),
+            itemBuilder: (context, index) {
+              final order = orders[index];
+              return InkWell(
+                onTap: () => _openOrderModal(order),
+                borderRadius: BorderRadius.circular(8),
+                child: Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: const Color(0xFFE0E0E0)),
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              order['orderNumber'],
+                              style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w900,
+                                color: Color(0xFF212121),
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              order['customerName'],
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: Color(0xFF757575),
+                              ),
+                            ),
+                            Text(
+                              '${order['feedName']} | ${order['quantity']} ${order['unit']}',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: Color(0xFF757575),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Row(
+                        children: [
+                          Text(
+                            order['status'].toString().toUpperCase(),
+                            style: const TextStyle(
+                              color: Color(0xFF1B5E20),
+                              fontWeight: FontWeight.w800,
+                              fontSize: 11,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          const Icon(
+                            Icons.chevron_right,
+                            color: Color(0xFF757575),
+                            size: 18,
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+      ],
+    );
+  }
+
+  Widget _buildInventoryView() {
+    final inventoryProvider = context.watch<InventoryProvider>();
+    final items = _showLowStockOnly
+        ? inventoryProvider.items.where((item) => item.isCritical).toList()
+        : inventoryProvider.items;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          'Inventory Records',
+          style: TextStyle(
+            fontSize: 22,
+            fontWeight: FontWeight.w900,
+            color: Color(0xFF212121),
+          ),
+        ),
+        const SizedBox(height: 4),
+        const Text(
+          'Review raw-material and finished-feed inventory from Laravel.',
+          style: TextStyle(fontSize: 13, color: Color(0xFF757575)),
+        ),
+        const SizedBox(height: 12),
+        FilterChip(
+          label: const Text('Low stock only'),
+          selected: _showLowStockOnly,
+          selectedColor: AppTheme.yellowGreen.withValues(alpha: 0.35),
+          checkmarkColor: AppTheme.blackForest,
+          onSelected: (selected) {
+            setState(() => _showLowStockOnly = selected);
+          },
+        ),
+        const SizedBox(height: 12),
+        if (inventoryProvider.inventoryStatus == LoadStatus.loading)
+          const Center(child: CircularProgressIndicator())
+        else if (inventoryProvider.inventoryStatus == LoadStatus.error)
+          _buildInlineMessage(
+            inventoryProvider.inventoryError ?? 'Unable to load inventory.',
+          )
+        else if (items.isEmpty)
+          _buildInlineMessage(
+            _showLowStockOnly
+                ? 'No low-stock inventory records.'
+                : 'No inventory records available.',
+          )
+        else
+          ListView.separated(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            itemCount: items.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 10),
+            itemBuilder: (context, index) {
+              final item = items[index];
+              final accent = item.isCritical
+                  ? Colors.red.shade700
+                  : AppTheme.seaGreen;
+
+              return Container(
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
                   color: Colors.white,
@@ -729,31 +1015,21 @@ class _ProductionDashboardScreenState
                   border: Border.all(color: const Color(0xFFE0E0E0)),
                 ),
                 child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            order['orderNumber'],
+                            item.name,
                             style: const TextStyle(
                               fontSize: 15,
                               fontWeight: FontWeight.w900,
                               color: Color(0xFF212121),
                             ),
                           ),
-                          const SizedBox(height: 2),
                           Text(
-                            order['customerName'],
-                            style: const TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
-                              color: Color(0xFF757575),
-                            ),
-                          ),
-                          Text(
-                            '${order['feedName']} | ${order['quantity']} ${order['unit']}',
+                            '${item.stockQuantity.toStringAsFixed(2)} ${item.unit ?? ''} | Reorder ${item.reorderLevel.toStringAsFixed(2)}',
                             style: const TextStyle(
                               fontSize: 12,
                               color: Color(0xFF757575),
@@ -762,37 +1038,33 @@ class _ProductionDashboardScreenState
                         ],
                       ),
                     ),
-                    Row(
-                      children: [
-                        Text(
-                          order['status'].toString().toUpperCase(),
-                          style: const TextStyle(
-                            color: Color(0xFF1B5E20),
-                            fontWeight: FontWeight.w800,
-                            fontSize: 11,
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        const Icon(
-                          Icons.chevron_right,
-                          color: Color(0xFF757575),
-                          size: 18,
-                        ),
-                      ],
+                    Text(
+                      item.displayStatus,
+                      style: TextStyle(
+                        color: accent,
+                        fontWeight: FontWeight.w900,
+                        fontSize: 11,
+                      ),
                     ),
                   ],
                 ),
-              ),
-            );
-          },
-        ),
+              );
+            },
+          ),
       ],
     );
   }
 
   Widget _buildReportsView() {
-    final double totalProduced =
-        _batchRecords.fold(0, (sum, item) => sum + (item['totalKg'] as double));
+    final dashboardProvider = context.watch<DashboardProvider>();
+    final summary = dashboardProvider.productionSummary;
+    final totalProduced =
+        summary?.feedProduced ??
+        _batchRecords.fold<double>(
+          0,
+          (sum, item) => sum + ((item['totalKg'] as num).toDouble()),
+        );
+    final batchCount = summary?.productionBatches ?? _batchRecords.length;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -811,7 +1083,7 @@ class _ProductionDashboardScreenState
             Expanded(
               child: _buildSummaryCard(
                 'Batches',
-                '${_batchRecords.length}',
+                '$batchCount',
                 const Color(0xFF1B5E20),
               ),
             ),
@@ -830,6 +1102,8 @@ class _ProductionDashboardScreenState
   }
 
   Widget _buildProfileView() {
+    final user = context.watch<AuthProvider>().user;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -851,8 +1125,8 @@ class _ProductionDashboardScreenState
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: const [
-              Text(
+            children: [
+              const Text(
                 'FULL NAME',
                 style: TextStyle(
                   fontSize: 11,
@@ -860,17 +1134,17 @@ class _ProductionDashboardScreenState
                   color: Color(0xFF1B5E20),
                 ),
               ),
-              SizedBox(height: 2),
+              const SizedBox(height: 2),
               Text(
-                'Production Staff User',
-                style: TextStyle(
+                user?.name ?? 'Production Staff',
+                style: const TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w700,
                   color: Color(0xFF212121),
                 ),
               ),
-              SizedBox(height: 12),
-              Text(
+              const SizedBox(height: 12),
+              const Text(
                 'ROLE',
                 style: TextStyle(
                   fontSize: 11,
@@ -878,8 +1152,8 @@ class _ProductionDashboardScreenState
                   color: Color(0xFF1B5E20),
                 ),
               ),
-              SizedBox(height: 2),
-              Text(
+              const SizedBox(height: 2),
+              const Text(
                 'Production Staff',
                 style: TextStyle(
                   fontSize: 16,
@@ -896,7 +1170,9 @@ class _ProductionDashboardScreenState
             foregroundColor: Colors.red,
             padding: const EdgeInsets.symmetric(vertical: 12),
           ),
-          onPressed: () {},
+          onPressed: () async {
+            await context.read<AuthProvider>().logout();
+          },
           child: const Text(
             'Sign out',
             style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
@@ -907,6 +1183,109 @@ class _ProductionDashboardScreenState
   }
 
   // --- Helper Layout Widgets ---
+
+  Widget _buildCriticalAlerts(InventoryProvider inventoryProvider) {
+    if (inventoryProvider.alertStatus == LoadStatus.loading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    if (inventoryProvider.alertStatus == LoadStatus.error) {
+      return _buildInlineMessage(
+        inventoryProvider.alertError ?? 'Unable to load inventory alerts.',
+      );
+    }
+
+    if (inventoryProvider.criticalAlerts.isEmpty) {
+      return _buildInlineMessage('No critical inventory alerts.');
+    }
+
+    return Column(
+      children: inventoryProvider.criticalAlerts
+          .take(3)
+          .map(_buildCriticalAlertCard)
+          .toList(growable: false),
+    );
+  }
+
+  Widget _buildCriticalAlertCard(InventoryItem item) {
+    final accentColor = item.status == 'out_of_stock'
+        ? Colors.red
+        : Colors.orange;
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        border: Border(
+          left: BorderSide(color: accentColor, width: 4),
+          top: const BorderSide(color: Color(0xFFE0E0E0)),
+          right: const BorderSide(color: Color(0xFFE0E0E0)),
+          bottom: const BorderSide(color: Color(0xFFE0E0E0)),
+        ),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  item.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w900,
+                    color: Color(0xFF212121),
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Current stock: ${item.stockQuantity.toStringAsFixed(2)} ${item.unit ?? ''}',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xFF757575),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          Text(
+            item.displayStatus,
+            style: TextStyle(
+              color: accentColor,
+              fontWeight: FontWeight.w800,
+              fontSize: 12,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildInlineMessage(String message) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: const Color(0xFFE0E0E0)),
+      ),
+      child: Text(
+        message,
+        textAlign: TextAlign.center,
+        style: const TextStyle(
+          color: Color(0xFF757575),
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
+  }
 
   Widget _buildSummaryCard(String title, String value, Color accentColor) {
     return Container(
@@ -983,19 +1362,20 @@ class _ProductionDashboardScreenState
       _buildHomeView(),
       _buildEntryView(),
       _buildOrdersView(),
+      _buildInventoryView(),
       _buildReportsView(),
       _buildProfileView(),
     ];
 
     return Scaffold(
-      backgroundColor: const Color(0xFF1B5E20),
+      backgroundColor: AppTheme.blackForest,
       body: SafeArea(
         child: Column(
           children: [
             // Header User Card
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-              color: const Color(0xFF1B5E20),
+              color: AppTheme.blackForest,
               child: Row(
                 children: [
                   const CircleAvatar(
@@ -1016,10 +1396,7 @@ class _ProductionDashboardScreenState
                       ),
                       Text(
                         'FeedTrack Mill Operations',
-                        style: TextStyle(
-                          color: Colors.white70,
-                          fontSize: 12,
-                        ),
+                        style: TextStyle(color: Colors.white70, fontSize: 12),
                       ),
                     ],
                   ),
@@ -1032,7 +1409,7 @@ class _ProductionDashboardScreenState
               child: Container(
                 width: double.infinity,
                 decoration: const BoxDecoration(
-                  color: Color(0xFFF9F9F9),
+                  color: AppTheme.platinum,
                   borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
                 ),
                 child: SingleChildScrollView(
@@ -1049,7 +1426,7 @@ class _ProductionDashboardScreenState
       bottomNavigationBar: BottomNavigationBar(
         currentIndex: _activeTabIndex,
         onTap: (index) => setState(() => _activeTabIndex = index),
-        selectedItemColor: const Color(0xFF1B5E20),
+        selectedItemColor: AppTheme.seaGreen,
         unselectedItemColor: const Color(0xFF757575),
         showUnselectedLabels: true,
         type: BottomNavigationBarType.fixed,
@@ -1068,6 +1445,11 @@ class _ProductionDashboardScreenState
             icon: Icon(Icons.receipt_long_outlined),
             activeIcon: Icon(Icons.receipt_long),
             label: 'Orders',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.inventory_2_outlined),
+            activeIcon: Icon(Icons.inventory_2),
+            label: 'Inventory',
           ),
           BottomNavigationBarItem(
             icon: Icon(Icons.bar_chart_outlined),
