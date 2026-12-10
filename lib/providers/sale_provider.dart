@@ -1,11 +1,11 @@
-import 'package:flutter/foundation.dart';
+import 'account_notifier.dart';
 
 import '../api/api_exception.dart';
 import '../models/load_status.dart';
 import '../models/transaction_requests.dart';
 import '../services/sale_service.dart';
 
-class SaleProvider extends ChangeNotifier {
+class SaleProvider extends AccountNotifier {
   final SaleService saleService;
 
   SaleProvider({SaleService? saleService})
@@ -16,6 +16,9 @@ class SaleProvider extends ChangeNotifier {
   int? createdSaleId;
 
   Future<int> createWalkInSale(CreateWalkInSaleRequest request) async {
+    if (status == LoadStatus.loading) {
+      throw StateError('A sale is already in progress.');
+    }
     status = LoadStatus.loading;
     error = null;
     createdSaleId = null;

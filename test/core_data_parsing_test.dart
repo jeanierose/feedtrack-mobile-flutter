@@ -76,6 +76,27 @@ void main() {
     expect(summary.totalRevenue, 12500.75);
   });
 
+  test('order decoder distinguishes a real zero from an invalid amount', () {
+    final order = <String, dynamic>{'id': 1, 'total_amount': '0.00'};
+    expect(OrderSummary.fromJson(order).totalAmount, 0);
+
+    for (final invalid in [null, 'unavailable', 'NaN']) {
+      expect(
+        () => OrderSummary.fromJson({...order, 'total_amount': invalid}),
+        throwsFormatException,
+      );
+    }
+    expect(
+      () => OrderSummary.fromJson({
+        ...order,
+        'items': [
+          {'feed_name': 'Starter', 'quantity': null},
+        ],
+      }),
+      throwsFormatException,
+    );
+  });
+
   test('parses critical inventory alert rows', () {
     final item = InventoryItem.fromJson({
       'id': 9,

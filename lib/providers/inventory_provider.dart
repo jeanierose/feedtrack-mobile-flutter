@@ -1,11 +1,11 @@
-import 'package:flutter/foundation.dart';
+import 'account_notifier.dart';
 
 import '../api/api_exception.dart';
 import '../models/inventory_item.dart';
 import '../models/load_status.dart';
 import '../services/inventory_service.dart';
 
-class InventoryProvider extends ChangeNotifier {
+class InventoryProvider extends AccountNotifier {
   final InventoryService inventoryService;
 
   InventoryProvider({InventoryService? inventoryService})
@@ -17,8 +17,19 @@ class InventoryProvider extends ChangeNotifier {
   List<InventoryItem> criticalAlerts = const [];
   String? inventoryError;
   String? alertError;
+  Future<void>? _inventoryFlight;
+  Future<void>? _alertFlight;
 
-  Future<void> loadInventory() async {
+  Future<void> loadInventory() =>
+      _inventoryFlight ??= Future<void>.microtask(_loadInventory)
+          .whenComplete(() => _inventoryFlight = null);
+
+  Future<void> reloadInventoryAfterAction() async {
+    await _inventoryFlight;
+    await loadInventory();
+  }
+
+  Future<void> _loadInventory() async {
     inventoryStatus = LoadStatus.loading;
     inventoryError = null;
     notifyListeners();
@@ -27,7 +38,6 @@ class InventoryProvider extends ChangeNotifier {
       items = await inventoryService.getInventory();
       inventoryStatus = items.isEmpty ? LoadStatus.empty : LoadStatus.success;
     } catch (exception) {
-      items = const [];
       inventoryStatus = LoadStatus.error;
       inventoryError = _messageFor(exception);
     } finally {
@@ -35,7 +45,16 @@ class InventoryProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> loadCriticalAlerts() async {
+  Future<void> loadCriticalAlerts() =>
+      _alertFlight ??= Future<void>.microtask(_loadCriticalAlerts)
+          .whenComplete(() => _alertFlight = null);
+
+  Future<void> reloadAlertsAfterAction() async {
+    await _alertFlight;
+    await loadCriticalAlerts();
+  }
+
+  Future<void> _loadCriticalAlerts() async {
     alertStatus = LoadStatus.loading;
     alertError = null;
     notifyListeners();
@@ -46,7 +65,6 @@ class InventoryProvider extends ChangeNotifier {
           ? LoadStatus.empty
           : LoadStatus.success;
     } catch (exception) {
-      criticalAlerts = const [];
       alertStatus = LoadStatus.error;
       alertError = _messageFor(exception);
     } finally {

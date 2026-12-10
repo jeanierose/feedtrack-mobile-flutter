@@ -47,6 +47,9 @@ class _LoginScreenState extends State<LoginScreen> {
         return;
       }
 
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Signed in successfully.')));
       context.go(AppRoutes.dashboardForRole(authProvider.user!.role));
     } catch (_) {}
   }
@@ -313,6 +316,15 @@ class _LoginCard extends StatelessWidget {
               ),
             ),
           ),
+          if (authProvider.notice case final String message) ...[
+            const SizedBox(height: 12),
+            _InlineMessage(
+              message: message,
+              icon: Icons.check_circle_outline,
+              color: AppTheme.seaGreen,
+              backgroundColor: AppTheme.yellowGreen.withValues(alpha: 0.14),
+            ),
+          ],
           if (authProvider.error != null) ...[
             const SizedBox(height: 12),
             _InlineMessage(
@@ -481,7 +493,7 @@ class _RegisterCard extends StatelessWidget {
           ),
           ElevatedButton(
             onPressed: () {
-              context.go(AppRoutes.register);
+              context.push(AppRoutes.register);
             },
             style: ElevatedButton.styleFrom(
               backgroundColor: AppTheme.seaGreen,

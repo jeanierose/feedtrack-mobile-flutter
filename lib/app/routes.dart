@@ -23,8 +23,9 @@ class AppRoutes {
       case 'cashier':
         return cashierDashboard;
       case 'customer':
-      default:
         return customerDashboard;
+      default:
+        return login;
     }
   }
 }

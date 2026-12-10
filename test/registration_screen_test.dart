@@ -9,6 +9,8 @@ import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 
 class _RegisterRepository extends AuthRepository {
+  static const confirmation =
+      'Registration submitted successfully. Your account is pending Super Administrator approval.';
   int registrationCalls = 0;
 
   @override
@@ -22,7 +24,7 @@ class _RegisterRepository extends AuthRepository {
     required String passwordConfirmation,
   }) async {
     registrationCalls++;
-    return 'An email will be sent to your account in successful verification.';
+    return confirmation;
   }
 
   @override
@@ -93,7 +95,7 @@ void main() {
     );
   });
 
-  testWidgets('registration success remains visible without redirecting', (
+  testWidgets('registration shows success and waits before opening login', (
     tester,
   ) async {
     final repository = _RegisterRepository();
@@ -102,7 +104,7 @@ void main() {
 
     await tester.enterText(find.byType(TextField).at(0), 'Jane');
     await tester.enterText(find.byType(TextField).at(1), 'Customer');
-    await tester.enterText(find.byType(TextField).at(2), 'jane@gmail.com');
+    await tester.enterText(find.byType(TextField).at(2), 'jane@example.com');
     await tester.enterText(find.byType(TextField).at(3), '09171234567');
     await tester.enterText(find.byType(TextField).at(4), 'Customer Address');
     await tester.enterText(find.byType(TextField).at(5), 'Password123!');
@@ -118,14 +120,15 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(repository.registrationCalls, 1);
-    expect(find.byType(Dialog), findsNothing);
+    expect(find.byType(AlertDialog), findsOneWidget);
     expect(find.text('Login Page'), findsNothing);
-    expect(find.text('Registration submitted'), findsOneWidget);
-    expect(
-      find.text(
-        'An email will be sent to your account in successful verification.',
-      ),
-      findsOneWidget,
-    );
+    expect(find.text('Registration Successful!'), findsOneWidget);
+    expect(find.text(_RegisterRepository.confirmation), findsOneWidget);
+
+    await tester.tap(find.text('Continue to Login'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Login Page'), findsOneWidget);
+    expect(repository.registrationCalls, 1);
   });
 }

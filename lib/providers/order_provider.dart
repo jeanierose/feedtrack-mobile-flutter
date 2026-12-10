@@ -17,17 +17,45 @@ class OrderProvider extends ChangeNotifier {
   List<OrderSummary> orders = const [];
   String? error;
   String? actionError;
+  bool _disposed = false;
+  Future<void>? _loadFlight;
 
-  Future<void> loadOrders() async {
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
+
+  Future<void> loadOrders() {
+    if (_disposed) return Future.value();
+    return _loadFlight ??= Future<void>.microtask(_loadOrders).whenComplete(() {
+      _loadFlight = null;
+    });
+  }
+
+  Future<void> reloadOrdersAfterAction() async {
+    await _loadFlight;
+    await loadOrders();
+  }
+
+  Future<void> _loadOrders() async {
+    if (_disposed) return;
     status = LoadStatus.loading;
     error = null;
     notifyListeners();
 
     try {
-      orders = await orderService.getOrders();
+      final saved = await orderService.getOrders();
+      if (_disposed) return;
+      orders = saved;
       status = orders.isEmpty ? LoadStatus.empty : LoadStatus.success;
     } catch (exception) {
-      orders = const [];
+      if (_disposed) return;
       status = LoadStatus.error;
       error = _messageFor(exception);
     } finally {
@@ -36,14 +64,25 @@ class OrderProvider extends ChangeNotifier {
   }
 
   Future<int> createOrder(CreateOrderRequest request) async {
+    return _submit(() => orderService.createOrder(request));
+  }
+
+  Future<OrderSummary> submitOrder(CreateOrderRequest request) {
+    return _submit(() => orderService.submitOrder(request));
+  }
+
+  Future<T> _submit<T>(Future<T> Function() save) async {
+    if (actionStatus == LoadStatus.loading) {
+      throw StateError('An order action is already in progress.');
+    }
     actionStatus = LoadStatus.loading;
     actionError = null;
     notifyListeners();
 
     try {
-      final id = await orderService.createOrder(request);
+      final saved = await save();
       actionStatus = LoadStatus.success;
-      return id;
+      return saved;
     } catch (exception) {
       actionStatus = LoadStatus.error;
       actionError = _messageFor(exception);
@@ -56,48 +95,26 @@ class OrderProvider extends ChangeNotifier {
   Future<void> updateDeliveryStatus({
     required int orderId,
     required bool completed,
-  }) async {
-    actionStatus = LoadStatus.loading;
-    actionError = null;
-    notifyListeners();
-
-    try {
-      await orderService.updateDeliveryStatus(
+  }) {
+    return _submit(
+      () => orderService.updateDeliveryStatus(
         orderId: orderId,
         deliveryStatus: completed ? 'completed' : 'pending',
-      );
-      actionStatus = LoadStatus.success;
-    } catch (exception) {
-      actionStatus = LoadStatus.error;
-      actionError = _messageFor(exception);
-      rethrow;
-    } finally {
-      notifyListeners();
-    }
+      ),
+    );
+  }
+
+  Future<void> confirmDelivery(int orderId) {
+    return _submit(() => orderService.confirmDelivery(orderId));
   }
 
   Future<int> completeSale({
     required int orderId,
     required CompleteOrderSaleRequest request,
-  }) async {
-    actionStatus = LoadStatus.loading;
-    actionError = null;
-    notifyListeners();
-
-    try {
-      final saleId = await orderService.completeSale(
-        orderId: orderId,
-        request: request,
-      );
-      actionStatus = LoadStatus.success;
-      return saleId;
-    } catch (exception) {
-      actionStatus = LoadStatus.error;
-      actionError = _messageFor(exception);
-      rethrow;
-    } finally {
-      notifyListeners();
-    }
+  }) {
+    return _submit(
+      () => orderService.completeSale(orderId: orderId, request: request),
+    );
   }
 
   String _messageFor(Object exception) {

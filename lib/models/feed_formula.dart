@@ -1,41 +1,78 @@
+import 'production_quantities.dart';
+
+class FeedFormulaOption {
+  FeedFormulaOption.fromJson(Map<String, dynamic> json)
+    : id = _readInt(json['id']),
+      name = json['name']?.toString() ?? 'Formulation',
+      version = _readInt(json['version']),
+      baseQuantityKg = _readKg(json['base_quantity']),
+      revision =
+          _readVersion(json['formula_version']) ??
+          (throw const FormatException('Missing formulation revision.'));
+
+  final int id;
+  final String name;
+  final int version;
+  final int baseQuantityKg;
+  final String revision;
+
+  String get label =>
+      '$name · v$version · ${formatProductionKg(baseQuantityKg)} kg';
+}
+
 class FeedFormula {
   final int id;
   final int feedId;
   final String feedName;
-  final double baseQuantity;
+  final int baseQuantityKg;
   final String baseUnit;
   final String? notes;
+  final String? version;
+  final String? name;
+  final int? versionNumber;
+  final String? expectedLossPercent;
   final List<FeedFormulaItem> items;
 
-  const FeedFormula({
+  double get baseQuantity => baseQuantityKg / 1000;
+
+  const FeedFormula._({
     required this.id,
     required this.feedId,
     required this.feedName,
-    required this.baseQuantity,
+    required this.baseQuantityKg,
     required this.baseUnit,
     required this.items,
     this.notes,
+    this.version,
+    this.name,
+    this.versionNumber,
+    this.expectedLossPercent,
   });
 
   factory FeedFormula.fromJson(Map<String, dynamic> json) {
     final items = json['items'];
+    final baseQuantityKg = _readKg(json['base_quantity']);
+    if (items is! List ||
+        items.any((item) => item is! Map<String, dynamic>) ||
+        baseQuantityKg <= 0) {
+      throw const FormatException('Invalid feed formulation.');
+    }
 
-    return FeedFormula(
+    return FeedFormula._(
       id: _readInt(json['id']),
       feedId: _readInt(json['feed_id']),
       feedName: json['feed_name']?.toString() ?? 'Feed product',
-      baseQuantity: _readDouble(json['base_quantity']),
+      baseQuantityKg: baseQuantityKg,
       baseUnit: json['base_unit']?.toString() ?? 'kg',
       notes: json['notes']?.toString(),
-      items: items is List
-          ? items
-                .whereType<Map>()
-                .map(
-                  (item) =>
-                      FeedFormulaItem.fromJson(Map<String, dynamic>.from(item)),
-                )
-                .toList(growable: false)
-          : const [],
+      version: _readVersion(json['formula_version']),
+      name: json['name']?.toString(),
+      versionNumber: json['version'] == null ? null : _readInt(json['version']),
+      expectedLossPercent: json['expected_loss_percent']?.toString(),
+      items: items
+          .cast<Map<String, dynamic>>()
+          .map(FeedFormulaItem.fromJson)
+          .toList(growable: false),
     );
   }
 }
@@ -44,18 +81,22 @@ class FeedFormulaItem {
   final int id;
   final int rawMaterialId;
   final String materialName;
-  final double quantityKg;
-  final double currentStock;
+  final int referenceKg;
+  final int stockKg;
   final String? unit;
-  final double reorderLevel;
+  final int reorderKg;
 
-  const FeedFormulaItem({
+  double get quantityKg => referenceKg / 1000;
+  double get currentStock => stockKg / 1000;
+  double get reorderLevel => reorderKg / 1000;
+
+  const FeedFormulaItem._({
     required this.id,
     required this.rawMaterialId,
     required this.materialName,
-    required this.quantityKg,
-    required this.currentStock,
-    required this.reorderLevel,
+    required this.referenceKg,
+    required this.stockKg,
+    required this.reorderKg,
     this.unit,
   });
 
@@ -68,14 +109,14 @@ class FeedFormulaItem {
   }
 
   factory FeedFormulaItem.fromJson(Map<String, dynamic> json) {
-    return FeedFormulaItem(
+    return FeedFormulaItem._(
       id: _readInt(json['id']),
       rawMaterialId: _readInt(json['raw_material_id']),
       materialName: json['material_name']?.toString() ?? 'Raw material',
-      quantityKg: _readDouble(json['quantity_kg']),
-      currentStock: _readDouble(json['current_stock']),
+      referenceKg: _readKg(json['quantity_kg']),
+      stockKg: _readKg(json['current_stock']),
       unit: json['unit']?.toString(),
-      reorderLevel: _readDouble(json['reorder_level']),
+      reorderKg: _readKg(json['reorder_level']),
     );
   }
 }
@@ -93,10 +134,19 @@ int _readInt(Object? value) {
   return parsed;
 }
 
-double _readDouble(Object? value) {
-  if (value is num) {
-    return value.toDouble();
-  }
+int _readKg(Object? value) {
+  final text = value?.toString().replaceFirstMapped(
+    RegExp(r'(\.\d{3})0+$'),
+    (match) => match.group(1)!,
+  );
+  return parseProductionKg(text ?? '') ??
+      (throw const FormatException('Invalid feed formulation quantity.'));
+}
 
-  return double.tryParse(value?.toString() ?? '') ?? 0;
+String? _readVersion(Object? value) {
+  if (value == null) return null;
+  if (value is String && RegExp(r'^[a-f0-9]{64}$').hasMatch(value)) {
+    return value;
+  }
+  throw const FormatException('Invalid formulation revision.');
 }

@@ -19,6 +19,9 @@ class AuthRepository {
     return _authService.getCurrentUser();
   }
 
+  Future<User> updateCustomerProfile(Map<String, String> fields) =>
+      _authService.updateCustomerProfile(fields);
+
   Future<void> logout() {
     return _authService.logout();
   }

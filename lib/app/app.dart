@@ -2,23 +2,47 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 
+import '../api/api_client.dart';
 import '../providers/auth_provider.dart';
+import '../providers/dashboard_provider.dart';
+import '../providers/feed_provider.dart';
+import '../providers/inventory_provider.dart';
+import '../providers/production_batch_provider.dart';
+import '../providers/sale_provider.dart';
+import '../providers/order_provider.dart';
+import '../providers/service_request_provider.dart';
 import '../screens/auth/login.dart';
 import '../screens/auth/register.dart';
 import '../screens/cashier/cashier_dashboard.dart';
 import '../screens/customer/customer_dashboard.dart';
 import '../screens/production/production_dashboard.dart';
 import '../screens/splash/splash_screen.dart';
+import '../services/dashboard_service.dart';
+import '../services/feed_service.dart';
+import '../services/inventory_service.dart';
+import '../services/order_service.dart';
+import '../services/production_batch_service.dart';
+import '../services/sale_service.dart';
+import '../services/service_request_service.dart';
 import 'routes.dart';
 import 'theme.dart';
 
-class FeedTrackApp extends StatelessWidget {
+class FeedTrackApp extends StatefulWidget {
   const FeedTrackApp({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    final authProvider = context.watch<AuthProvider>();
-    final router = GoRouter(
+  State<FeedTrackApp> createState() => _FeedTrackAppState();
+}
+
+class _FeedTrackAppState extends State<FeedTrackApp> {
+  late final GoRouter _router;
+  late final ApiClient? _apiClient = context.read<ApiClient?>();
+
+  @override
+  void initState() {
+    super.initState();
+    final authProvider = context.read<AuthProvider>();
+    _router = GoRouter(
       initialLocation: AppRoutes.splash,
       refreshListenable: authProvider,
       redirect: (context, state) {
@@ -26,11 +50,20 @@ class FeedTrackApp extends StatelessWidget {
         final user = authProvider.user;
 
         if (authProvider.isRestoring) {
-          return null;
+          if (location == AppRoutes.splash) return null;
+          return location == AppRoutes.register
+              ? '${AppRoutes.splash}?from=register'
+              : AppRoutes.splash;
         }
 
-        if (user == null) {
-          if (AppRoutes.isProtected(location) || location == AppRoutes.splash) {
+        if (user == null || !user.isMobileRole || !user.isApproved) {
+          if (location == AppRoutes.splash &&
+              state.uri.queryParameters['from'] == 'register') {
+            return AppRoutes.register;
+          }
+          if (state.error != null ||
+              AppRoutes.isProtected(location) ||
+              location == AppRoutes.splash) {
             return AppRoutes.login;
           }
 
@@ -39,7 +72,8 @@ class FeedTrackApp extends StatelessWidget {
 
         final dashboardRoute = AppRoutes.dashboardForRole(user.role);
 
-        if (location == AppRoutes.splash ||
+        if (state.error != null ||
+            location == AppRoutes.splash ||
             location == AppRoutes.login ||
             location == AppRoutes.register) {
           return dashboardRoute;
@@ -74,24 +108,94 @@ class FeedTrackApp extends StatelessWidget {
         GoRoute(
           path: AppRoutes.customerDashboard,
           builder: (context, state) {
-            return const CustomerDashboardUI();
+            return MultiProvider(
+              key: ValueKey(authProvider.user?.id),
+              providers: [
+                ChangeNotifierProvider(
+                  create: (_) => FeedProvider(
+                    feedService: FeedService(apiClient: _apiClient),
+                    customerCatalog: true,
+                  ),
+                ),
+                ChangeNotifierProvider(
+                  create: (_) => OrderProvider(
+                    orderService: OrderService(apiClient: _apiClient),
+                  ),
+                ),
+                ChangeNotifierProvider(
+                  create: (_) => ServiceRequestProvider(
+                    service: ServiceRequestService(apiClient: _apiClient),
+                  ),
+                ),
+              ],
+              child: const CustomerDashboardUI(),
+            );
           },
         ),
         GoRoute(
           path: AppRoutes.cashierDashboard,
           builder: (context, state) {
-            return const CashierDashboardUI();
+            return _accountScope(
+              authProvider.user?.id,
+              const CashierDashboardUI(),
+            );
           },
         ),
         GoRoute(
           path: AppRoutes.productionDashboard,
           builder: (context, state) {
-            return const ProductionDashboardScreen();
+            return _accountScope(
+              authProvider.user?.id,
+              const ProductionDashboardScreen(),
+            );
           },
         ),
       ],
     );
+  }
 
+  Widget _accountScope(int? id, Widget child) => MultiProvider(
+    key: ValueKey(id),
+    providers: [
+      ChangeNotifierProvider(
+        create: (_) =>
+            FeedProvider(feedService: FeedService(apiClient: _apiClient)),
+      ),
+      ChangeNotifierProvider(
+        create: (_) => InventoryProvider(
+          inventoryService: InventoryService(apiClient: _apiClient),
+        ),
+      ),
+      ChangeNotifierProvider(
+        create: (_) =>
+            OrderProvider(orderService: OrderService(apiClient: _apiClient)),
+      ),
+      ChangeNotifierProvider(
+        create: (_) => DashboardProvider(
+          dashboardService: DashboardService(apiClient: _apiClient),
+        ),
+      ),
+      ChangeNotifierProvider(
+        create: (_) => ProductionBatchProvider(
+          productionBatchService: ProductionBatchService(apiClient: _apiClient),
+        ),
+      ),
+      ChangeNotifierProvider(
+        create: (_) =>
+            SaleProvider(saleService: SaleService(apiClient: _apiClient)),
+      ),
+    ],
+    child: child,
+  );
+
+  @override
+  void dispose() {
+    _router.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     return MaterialApp.router(
       title: 'FeedTrack',
 
@@ -99,7 +203,7 @@ class FeedTrackApp extends StatelessWidget {
 
       theme: AppTheme.lightTheme,
 
-      routerConfig: router,
+      routerConfig: _router,
     );
   }
 }

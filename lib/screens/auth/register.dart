@@ -1,4 +1,3 @@
-
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
@@ -54,19 +53,16 @@ class _RegisterScreenState extends State<RegisterScreen> {
     });
   }
 
-  bool _isGmailAddress(String value) {
-    return RegExp(
-      r'^[A-Za-z0-9._%+\-]+@gmail\.com$',
-      caseSensitive: false,
-    ).hasMatch(value.trim());
-  }
+  bool _isEmailAddress(String value) =>
+      RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(value.trim());
 
-  Future<void> _showRegistrationSuccessDialog() async {
+  Future<void> _showRegistrationSuccessDialog(String message) async {
     await showDialog<void>(
       context: context,
       barrierDismissible: false,
       builder: (dialogContext) {
         return AlertDialog(
+          scrollable: true,
           backgroundColor: Colors.white,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
@@ -91,10 +87,10 @@ class _RegisterScreenState extends State<RegisterScreen> {
                 ),
               ),
               const SizedBox(height: 10),
-              const Text(
-                'Your registration has been successfully submitted. Thank you for registering with FeedTrack!',
+              Text(
+                message,
                 textAlign: TextAlign.center,
-                style: TextStyle(
+                style: const TextStyle(
                   color: Colors.black87,
                   fontSize: 14,
                   height: 1.5,
@@ -121,10 +117,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                 ),
                 child: const Text(
                   'Continue to Login',
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 15,
-                  ),
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                 ),
               ),
             ),
@@ -146,21 +139,22 @@ class _RegisterScreenState extends State<RegisterScreen> {
       return;
     }
 
-    if (!_isGmailAddress(_email)) {
+    if (!_isEmailAddress(_email)) {
       setState(() {
-        _formError = 'Use a valid Gmail address.';
+        _formError = 'Enter a valid email address.';
       });
       return;
     }
 
     final authProvider = context.read<AuthProvider>();
+    if (authProvider.isSubmitting) return;
 
     setState(() {
       _formError = null;
     });
 
     try {
-      await authProvider.registerCustomer(
+      final message = await authProvider.registerCustomer(
         firstName: _firstName.trim(),
         lastName: _lastName.trim(),
         email: _email.trim(),
@@ -172,7 +166,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
       if (!mounted) return;
 
-      await _showRegistrationSuccessDialog();
+      await _showRegistrationSuccessDialog(message);
     } catch (error) {
       if (!mounted) return;
 
@@ -318,7 +312,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                             },
                             decoration: const InputDecoration(
                               labelText: 'Email',
-                              hintText: 'customer@gmail.com',
+                              hintText: 'customer@example.com',
                               border: OutlineInputBorder(),
                               contentPadding: EdgeInsets.symmetric(
                                 horizontal: 12,
@@ -528,10 +522,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                 if (title != null) ...[
                   Text(
                     title,
-                    style: TextStyle(
-                      color: color,
-                      fontWeight: FontWeight.w900,
-                    ),
+                    style: TextStyle(color: color, fontWeight: FontWeight.w900),
                   ),
                   const SizedBox(height: 2),
                 ],

@@ -21,10 +21,10 @@ class InventoryService {
 
   Future<List<InventoryItem>> _getItems(String endpoint) async {
     try {
-      final response = await apiClient.dio.get<Object?>(endpoint);
-      return ApiResponse.readDataList(response.data)
-          .map(InventoryItem.fromJson)
-          .toList(growable: false);
+      return await apiClient.getValidated(
+        endpoint,
+        (data) => ApiResponse.decodeList(data, InventoryItem.fromJson),
+      );
     } on DioException catch (error) {
       throw ApiException.fromDio(error);
     }

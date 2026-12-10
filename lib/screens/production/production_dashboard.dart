@@ -1,21 +1,59 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../app/feed_assets.dart';
+import '../../app/dashboard_page_chrome.dart';
+import '../../app/dashboard_refresh.dart';
+import '../../app/feedtrack_ui.dart';
 import '../../app/theme.dart';
-import '../../models/feed_formula.dart';
+
+import '../../models/dashboard_summary.dart';
 import '../../models/feed_product.dart';
 import '../../models/inventory_item.dart';
 import '../../models/load_status.dart';
 import '../../models/order_summary.dart';
-import '../../models/transaction_requests.dart';
+import '../../models/production_batch.dart';
+import '../../models/report_period.dart';
+
+import '../../offline/offline_sync.dart';
+import '../../offline/offline_widgets.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/dashboard_provider.dart';
 import '../../providers/feed_provider.dart';
 import '../../providers/inventory_provider.dart';
 import '../../providers/order_provider.dart';
 import '../../providers/production_batch_provider.dart';
-import '../../services/feed_formula_service.dart';
+
+import '../orders/order_details.dart';
+import 'inventory_preview.dart';
+import 'production_batch_history.dart';
+import 'production_entry_form.dart';
+
+enum _AnimalCategory {
+  chicken('Chicken', FeedAssets.chickenAnimal, FeedAssets.chickenSack),
+  pig('Pig', FeedAssets.swineAnimal, FeedAssets.swineSack),
+  cowGoats(
+    'Cow & Goats',
+    FeedAssets.cowsAndGoatsAnimal,
+    FeedAssets.cowsAndGoatsSack,
+  );
+
+  const _AnimalCategory(this.label, this.animal, this.feed);
+  final String label;
+  final String animal;
+  final String feed;
+
+  bool includes(FeedProduct product) {
+    final name = product.category?.toLowerCase() ?? '';
+    return switch (this) {
+      chicken => RegExp(r'chicken|poultry').hasMatch(name),
+      pig => RegExp(r'pig|hog|swine').hasMatch(name),
+      cowGoats => RegExp(r'cow|goat|cattle|ruminant').hasMatch(name),
+    };
+  }
+}
 
 class ProductionDashboardScreen extends StatefulWidget {
   const ProductionDashboardScreen({super.key});
@@ -26,40 +64,23 @@ class ProductionDashboardScreen extends StatefulWidget {
 }
 
 class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
-  int _activeTabIndex = 1; // Default to 'entry' tab index (1)
-
-  // Dummy Batch Records
-  final List<Map<String, dynamic>> _batchRecords = [
-    {
-      'id': 'BATCH-1',
-      'feedName': 'Broiler Starter Feed',
-      'quantity': 10,
-      'unit': 'sacks',
-      'totalKg': 500,
-      'persisted': true,
-      'formulationSource': 'api',
-    },
-    {
-      'id': 'BATCH-2',
-      'feedName': 'Swine Grower Pellets',
-      'quantity': 250,
-      'unit': 'kg',
-      'totalKg': 250,
-      'persisted': false,
-      'formulationSource': 'fallback',
-    },
-  ];
-
-  // --- Modal Controllers & State ---
-  final _batchQuantityController = TextEditingController();
-  String _batchUnit = 'kg';
-  bool _isComputed = false;
-  Map<String, dynamic>? _selectedFeedForBatch;
-  bool _showLowStockOnly = false;
-  final FeedFormulaService _formulaService = FeedFormulaService();
-
-  String _selectedOrderStatus = 'Pending';
-  Map<String, dynamic>? _selectedOrderForModal;
+  int _activeTabIndex = 1;
+  bool _deliveriesOnly = false;
+  final _inventorySearch = TextEditingController();
+  String _inventoryType = 'raw_material';
+  String _inventoryStatus = 'all';
+  String? _feedCategory;
+  int? _focusedInventoryId;
+  bool _syncingHome = false;
+  final _orderFlowBusy = ValueNotifier(false);
+  bool _confirmingOrderAction = false;
+  Future<void>? _refreshFlight;
+  bool _refreshRequested = false;
+  ReportPeriod? _reportPeriod;
+  Map<String, String>? _reportQuery;
+  Future<DashboardSummary>? _productionReport;
+  OfflineConnection? _connectionNotice;
+  Timer? _noticeTimer;
 
   @override
   void initState() {
@@ -67,1071 +88,1132 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
 
+      final batches = context.read<ProductionBatchProvider>();
+      if (batches.historyStatus == LoadStatus.initial) batches.loadHistory();
+
       final feedProvider = context.read<FeedProvider>();
       if (feedProvider.status == LoadStatus.initial) {
         feedProvider.loadFeeds();
-      }
-
-      final orderProvider = context.read<OrderProvider>();
-      if (orderProvider.status == LoadStatus.initial) {
-        orderProvider.loadOrders();
       }
 
       final inventoryProvider = context.read<InventoryProvider>();
       if (inventoryProvider.alertStatus == LoadStatus.initial) {
         inventoryProvider.loadCriticalAlerts();
       }
-      if (inventoryProvider.inventoryStatus == LoadStatus.initial) {
-        inventoryProvider.loadInventory();
-      }
-
-      final dashboardProvider = context.read<DashboardProvider>();
-      if (dashboardProvider.productionStatus == LoadStatus.initial) {
-        dashboardProvider.loadProductionSummary();
-      }
     });
+  }
+
+  void _openTab(int index, {bool deliveriesOnly = false}) {
+    setState(() {
+      _activeTabIndex = index;
+      _deliveriesOnly = deliveriesOnly;
+    });
+    switch (index) {
+      case 0 || 4:
+        final dashboard = context.read<DashboardProvider>();
+        if (dashboard.productionStatus == LoadStatus.initial ||
+            dashboard.productionStatus == LoadStatus.error) {
+          dashboard.loadProductionSummary();
+        }
+        _loadInventoryIfNeeded();
+      case 2:
+        final orders = context.read<OrderProvider>();
+        if (orders.status == LoadStatus.initial ||
+            orders.status == LoadStatus.error) {
+          orders.loadOrders();
+        }
+      case 3:
+        _loadInventoryIfNeeded();
+    }
+  }
+
+  void _loadInventoryIfNeeded() {
+    final inventory = context.read<InventoryProvider>();
+    if (inventory.inventoryStatus == LoadStatus.initial ||
+        inventory.inventoryStatus == LoadStatus.error) {
+      inventory.loadInventory();
+    }
   }
 
   @override
   void dispose() {
-    _batchQuantityController.dispose();
+    _noticeTimer?.cancel();
+    _inventorySearch.dispose();
+    _orderFlowBusy.dispose();
     super.dispose();
   }
 
-  List<Map<String, dynamic>> _feedMaps(FeedProvider feedProvider) {
-    if (feedProvider.status != LoadStatus.success) {
-      return const [];
-    }
-
-    return feedProvider.feeds.map(_feedMap).toList(growable: false);
-  }
-
-  Map<String, dynamic> _feedMap(FeedProduct feed) {
-    return {
-      'id': feed.id.toString(),
-      'name': feed.name,
-      'category': feed.category ?? 'Other',
-      'unit': feed.unit ?? 'kg',
-      'price': feed.price ?? 0,
-    };
-  }
-
-  List<Map<String, dynamic>> _orderMaps(OrderProvider orderProvider) {
-    if (orderProvider.status != LoadStatus.success) {
-      return const [];
-    }
-
-    return orderProvider.orders.map(_orderMap).toList(growable: false);
-  }
-
-  Map<String, dynamic> _orderMap(OrderSummary order) {
-    final firstItem = order.items.isEmpty ? null : order.items.first;
-
-    return {
-      'id': order.id.toString(),
-      'orderNumber': order.orderNumber.isEmpty
-          ? '#${order.id}'
-          : order.orderNumber,
-      'customerName': order.customerName,
-      'feedName': firstItem?.feedName ?? 'Feed order',
-      'quantity': firstItem?.quantity ?? 0,
-      'unit': 'sacks',
-      'status': _displayOrderStatus(order.orderStatus),
-    };
-  }
-
-  String _displayOrderStatus(String status) {
-    return switch (status) {
-      'approved' => 'Pending',
-      'completed' => 'Delivered',
-      '' => 'Pending',
-      _ => status[0].toUpperCase() + status.substring(1),
-    };
-  }
-
-  void _openBatchModal(Map<String, dynamic> feed) {
-    setState(() {
-      _selectedFeedForBatch = feed;
-      _batchQuantityController.clear();
-      _batchUnit = 'kg';
-      _isComputed = false;
+  void _showConnectionNotice(OfflineConnection connection) {
+    _noticeTimer?.cancel();
+    setState(() => _connectionNotice = connection);
+    _noticeTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted) setState(() => _connectionNotice = null);
     });
-
-    final formulaFuture = _formulaService.getFormula(
-      int.parse(feed['id'].toString()),
-    );
-
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (context) {
-        return StatefulBuilder(
-          builder: (BuildContext context, StateSetter setModalState) {
-            final double totalKg = _batchUnit == 'sacks'
-                ? (double.tryParse(_batchQuantityController.text) ?? 0) * 50
-                : (double.tryParse(_batchQuantityController.text) ?? 0);
-
-            return Container(
-              decoration: const BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-              ),
-              padding: EdgeInsets.only(
-                left: 20,
-                right: 20,
-                top: 20,
-                bottom: MediaQuery.of(context).viewInsets.bottom + 20,
-              ),
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    const Text(
-                      'Production Batch',
-                      style: TextStyle(
-                        fontSize: 22,
-                        fontWeight: FontWeight.w900,
-                        color: Color(0xFF212121),
-                      ),
-                    ),
-                    Text(
-                      _selectedFeedForBatch?['name'] ?? '',
-                      style: const TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFF757575),
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    TextField(
-                      controller: _batchQuantityController,
-                      keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
-                        labelText: 'Quantity',
-                        hintText: '0',
-                        border: OutlineInputBorder(),
-                        contentPadding: EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 14,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    DropdownButtonFormField<String>(
-                      initialValue: _batchUnit,
-                      decoration: const InputDecoration(
-                        labelText: 'Unit',
-                        border: OutlineInputBorder(),
-                        contentPadding: EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 14,
-                        ),
-                      ),
-                      items: const [
-                        DropdownMenuItem(value: 'kg', child: Text('kg')),
-                        DropdownMenuItem(value: 'sacks', child: Text('sacks')),
-                      ],
-                      onChanged: (val) {
-                        setModalState(() {
-                          _batchUnit = val ?? 'kg';
-                        });
-                      },
-                    ),
-                    const SizedBox(height: 16),
-                    ElevatedButton(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFF1B5E20),
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(vertical: 12),
-                      ),
-                      onPressed: () {
-                        setModalState(() {
-                          _isComputed = true;
-                        });
-                      },
-                      child: const Text('Compute raw materials'),
-                    ),
-                    if (_isComputed && totalKg > 0) ...[
-                      const SizedBox(height: 16),
-                      FutureBuilder<FeedFormula>(
-                        future: formulaFuture,
-                        builder: (context, snapshot) {
-                          if (snapshot.connectionState ==
-                              ConnectionState.waiting) {
-                            return const Center(
-                              child: Padding(
-                                padding: EdgeInsets.all(16),
-                                child: CircularProgressIndicator(),
-                              ),
-                            );
-                          }
-
-                          if (snapshot.hasError || !snapshot.hasData) {
-                            return _buildInlineMessage(
-                              'Unable to load this feed formulation.',
-                            );
-                          }
-
-                          return _buildFormulaPreview(snapshot.data!, totalKg);
-                        },
-                      ),
-                    ],
-                    const SizedBox(height: 20),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        TextButton(
-                          onPressed: () => Navigator.pop(context),
-                          child: const Text(
-                            'Close',
-                            style: TextStyle(color: Color(0xFF757575)),
-                          ),
-                        ),
-                        ElevatedButton(
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: const Color(0xFF1B5E20),
-                            foregroundColor: Colors.white,
-                          ),
-                          onPressed: _isComputed
-                              ? () async {
-                                  final quantity =
-                                      double.tryParse(
-                                        _batchQuantityController.text,
-                                      ) ??
-                                      0;
-                                  final request = ProductionBatchRequest(
-                                    feedId: int.parse(feed['id'].toString()),
-                                    batchDate: DateTime.now(),
-                                    quantity: quantity,
-                                    unit: _batchUnit == 'sacks'
-                                        ? ProductionBatchUnit.sacks
-                                        : ProductionBatchUnit.kilograms,
-                                  );
-                                  final batchProvider = this.context
-                                      .read<ProductionBatchProvider>();
-                                  final dashboardProvider = this.context
-                                      .read<DashboardProvider>();
-                                  final inventoryProvider = this.context
-                                      .read<InventoryProvider>();
-                                  final navigator = Navigator.of(context);
-                                  final messenger = ScaffoldMessenger.of(
-                                    this.context,
-                                  );
-
-                                  try {
-                                    final formula = await formulaFuture;
-                                    final shortage = _formulaShortage(
-                                      formula,
-                                      totalKg,
-                                    );
-                                    if (shortage != null) {
-                                      messenger.showSnackBar(
-                                        SnackBar(content: Text(shortage)),
-                                      );
-                                      return;
-                                    }
-
-                                    final batchId = await batchProvider
-                                        .createBatch(request);
-                                    await dashboardProvider
-                                        .loadProductionSummary();
-                                    await inventoryProvider
-                                        .loadCriticalAlerts();
-                                    if (!mounted) return;
-                                    setState(() {
-                                      _batchRecords.insert(0, {
-                                        'id': 'BATCH-$batchId',
-                                        'feedName':
-                                            _selectedFeedForBatch!['name'],
-                                        'quantity': quantity,
-                                        'unit': _batchUnit,
-                                        'totalKg': totalKg,
-                                        'persisted': true,
-                                        'formulationSource': 'api',
-                                      });
-                                    });
-                                    navigator.pop();
-                                  } catch (_) {
-                                    if (!mounted) return;
-                                    messenger.showSnackBar(
-                                      SnackBar(
-                                        content: Text(
-                                          batchProvider.error ?? 'Unable to save production batch.',
-                                        ),
-                                      ),
-                                    );
-                                  }
-                                }
-                              : null,
-                          child: const Text('Confirm and save'),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
-      },
-    );
   }
 
-  void _openOrderModal(Map<String, dynamic> order) {
-    setState(() {
-      _selectedOrderForModal = order;
-      _selectedOrderStatus = order['status'];
-    });
-
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (context) {
-        return StatefulBuilder(
-          builder: (BuildContext context, StateSetter setModalState) {
-            const statusOptions = [
-              'Pending',
-              'Preparing',
-              'Ready for Dispatch',
-              'Delivered',
-              'Cancelled',
-            ];
-
-            return Container(
-              decoration: const BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-              ),
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const Text(
-                    'Update Delivery Status',
-                    style: TextStyle(
-                      fontSize: 22,
-                      fontWeight: FontWeight.w900,
-                      color: Color(0xFF212121),
-                    ),
-                  ),
-                  Text(
-                    _selectedOrderForModal?['orderNumber'] ?? '',
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
-                      color: Color(0xFF757575),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: statusOptions.map((status) {
-                      final isActive = _selectedOrderStatus == status;
-                      return ChoiceChip(
-                        label: Text(status),
-                        selected: isActive,
-                        selectedColor: const Color(0xFF1B5E20),
-                        labelStyle: TextStyle(
-                          color: isActive
-                              ? Colors.white
-                              : const Color(0xFF1B5E20),
-                          fontWeight: FontWeight.w800,
-                          fontSize: 12,
-                        ),
-                        onSelected: (selected) {
-                          if (selected) {
-                            setModalState(() {
-                              _selectedOrderStatus = status;
-                            });
-                          }
-                        },
-                      );
-                    }).toList(),
-                  ),
-                  const SizedBox(height: 20),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      TextButton(
-                        onPressed: () => Navigator.pop(context),
-                        child: const Text(
-                          'Close',
-                          style: TextStyle(color: Color(0xFF757575)),
-                        ),
-                      ),
-                      ElevatedButton(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF1B5E20),
-                          foregroundColor: Colors.white,
-                        ),
-                        onPressed: () async {
-                          final completed =
-                              _selectedOrderStatus == 'Delivered' ||
-                              _selectedOrderStatus == 'Completed';
-                          final orderProvider = this.context
-                              .read<OrderProvider>();
-                          final navigator = Navigator.of(context);
-                          final messenger = ScaffoldMessenger.of(this.context);
-
-                          try {
-                            await orderProvider.updateDeliveryStatus(
-                              orderId: int.parse(order['id'].toString()),
-                              completed: completed,
-                            );
-                            await orderProvider.loadOrders();
-                            if (!mounted) return;
-                            setState(() {
-                              order['status'] = completed
-                                  ? 'Delivered'
-                                  : 'Pending';
-                            });
-                            navigator.pop();
-                          } catch (_) {
-                            if (!mounted) return;
-                            messenger.showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  orderProvider.actionError ??
-                                      'Unable to update delivery status.',
-                                ),
-                              ),
-                            );
-                          }
-                        },
-                        child: const Text('Save status'),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-
-  String? _formulaShortage(FeedFormula formula, double totalKg) {
-    for (final item in formula.items) {
-      final required = item.requiredQuantityFor(
-        totalKg,
-        baseQuantity: formula.baseQuantity,
-      );
-      if (required > item.currentStock) {
-        return 'Insufficient ${item.materialName}. Required ${required.toStringAsFixed(1)} ${item.unit ?? 'kg'}, available ${item.currentStock.toStringAsFixed(1)} ${item.unit ?? 'kg'}.';
+  Future<void> _syncNow(OfflineSync manager) async {
+    final scope = manager.reads.scope;
+    if (_syncingHome || scope == null) return;
+    setState(() => _syncingHome = true);
+    final previouslySynced = {
+      for (final op in manager.operations)
+        if (op.status == OfflineStatus.synced) op.id,
+    };
+    String message;
+    try {
+      await manager.check(resetProbeFailures: true);
+      final operations = manager.operations;
+      if (operations.any((op) => op.status == OfflineStatus.requiresReview)) {
+        message = 'Requires review. Open Sync Center for details.';
+      } else if (manager.error != null ||
+          operations.any((op) => op.status == OfflineStatus.failed)) {
+        message = 'Sync failed. Open Sync Center for details.';
+      } else if (operations.any((op) => op.isQueued)) {
+        message = 'Sync pending. Open Sync Center for details.';
+      } else if (manager.connection != OfflineConnection.online) {
+        message = 'Sync failed. Open Sync Center for details.';
+      } else if (operations.any((op) => !previouslySynced.contains(op.id))) {
+        message = 'Sync completed';
+      } else {
+        message = 'No pending operations';
       }
+    } catch (_) {
+      message = 'Sync failed. Open Sync Center for details.';
+    } finally {
+      if (mounted) setState(() => _syncingHome = false);
     }
-
-    return null;
+    if (!mounted || manager.reads.scope != scope) {
+      return;
+    }
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          behavior: SnackBarBehavior.floating,
+          action: SnackBarAction(
+            label: 'Sync Center',
+            onPressed: () => showSyncCenter(context, manager),
+          ),
+        ),
+      );
   }
 
-  Widget _buildFormulaPreview(FeedFormula formula, double totalKg) {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: AppTheme.mutedSurface,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: AppTheme.yellowGreen.withValues(alpha: 0.5)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'Formula for ${formula.feedName}',
-            style: const TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w900,
-              color: AppTheme.darkTeal,
-            ),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            'Total production: ${totalKg.toStringAsFixed(0)} kg',
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w700,
-              color: AppTheme.darkTeal,
-            ),
-          ),
-          const SizedBox(height: 10),
-          ...formula.items.map((item) {
-            final required = item.requiredQuantityFor(
-              totalKg,
-              baseQuantity: formula.baseQuantity,
-            );
-            final isShort = required > item.currentStock;
+  Future<void> _updateOrder(
+    BuildContext detailContext,
+    OrderSummary order,
+    Future<void> Function() reload,
+  ) async {
+    final delivery = order.canConfirmDelivery;
+    final provider = context.read<OrderProvider>();
+    if (context.read<OfflineSync?>()?.isOffline == true) {
+      await feedTrackResult(
+        detailContext,
+        title: 'Connection Required',
+        message:
+            'Connect to FeedTrack to approve an order or confirm a delivery.',
+        success: false,
+      );
+      return;
+    }
+    if (_confirmingOrderAction || provider.actionStatus == LoadStatus.loading) {
+      return;
+    }
+    final dashboard = context.read<DashboardProvider>();
+    final action = delivery ? 'Confirm delivery' : 'Approve order';
+    _confirmingOrderAction = true;
+    try {
+      final confirmed = await feedTrackConfirm(
+        detailContext,
+        title: action,
+        message: delivery
+            ? 'Confirm that ${order.orderNumber} was physically delivered.'
+            : 'Approve ${order.orderNumber} for payment.',
+        action: action,
+      );
+      if (!confirmed || !mounted || !detailContext.mounted) return;
+      _orderFlowBusy.value = true;
+      if (delivery) {
+        await provider.confirmDelivery(order.id);
+      } else {
+        await provider.updateDeliveryStatus(orderId: order.id, completed: true);
+      }
+      unawaited(dashboard.reloadProductionSummaryAfterAction());
+      await Future.wait([
+        provider.reloadOrdersAfterAction(),
+        if (detailContext.mounted) reload(),
+      ]);
+      if (mounted) _orderFlowBusy.value = false;
+      if (detailContext.mounted) {
+        await feedTrackResult(
+          detailContext,
+          title: delivery ? 'Delivery Recorded' : 'Order Approved',
+          message: order.orderNumber,
+        );
+      }
+    } catch (error) {
+      if (mounted) _orderFlowBusy.value = false;
+      if (detailContext.mounted) {
+        await feedTrackResult(
+          detailContext,
+          title: 'Unable to Update Order',
+          message: error.toString(),
+          success: false,
+        );
+      }
+    } finally {
+      _confirmingOrderAction = false;
+      if (mounted) _orderFlowBusy.value = false;
+    }
+  }
 
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 6),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      item.materialName,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                  ),
-                  Text(
-                    '${required.toStringAsFixed(1)} ${item.unit ?? 'kg'}',
-                    style: TextStyle(
-                      color: isShort ? Colors.red.shade700 : AppTheme.seaGreen,
-                      fontWeight: FontWeight.w900,
-                    ),
-                  ),
-                ],
+  Widget _buildHomeView() {
+    final dashboard = context.watch<DashboardProvider>();
+    final inventory = context.watch<InventoryProvider>();
+    final summary = dashboard.productionSummary;
+    final loading =
+        dashboard.productionStatus == LoadStatus.initial ||
+        dashboard.productionStatus == LoadStatus.loading;
+    final unavailable = dashboard.productionStatus == LoadStatus.error;
+    final incomplete = summary?.completedDeliveries == null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _homePair(
+          _summaryCard(
+            label: 'Production',
+            caption: 'Feed produced',
+            value: unavailable || summary == null
+                ? null
+                : _homeWeight(summary.feedProduced),
+            tint: Color.alphaBlend(
+              AppTheme.seaGreen.withValues(alpha: .12),
+              AppTheme.white,
+            ),
+            icon: Icons.science_outlined,
+            color: AppTheme.blackForest,
+            loading: loading,
+          ),
+          _summaryCard(
+            label: 'Deliveries',
+            caption: 'Completed Deliveries',
+            value: unavailable
+                ? null
+                : summary?.completedDeliveries?.toString(),
+            tint: Color.alphaBlend(
+              AppTheme.darkTeal.withValues(alpha: .10),
+              AppTheme.white,
+            ),
+            icon: Icons.local_shipping_outlined,
+            color: AppTheme.darkTeal,
+            loading: loading,
+          ),
+        ),
+        if (unavailable || (!loading && incomplete)) ...[
+          const SizedBox(height: 8),
+          FeedTrackEmptyState(
+            dashboard.productionError ??
+                (unavailable
+                    ? 'Unable to load the production summary.'
+                    : 'Some operations metrics are unavailable.'),
+            retry: dashboard.loadProductionSummary,
+          ),
+        ],
+        const SizedBox(height: 12),
+        _homePair(
+          _homeShortcut(
+            'Production',
+            Icons.science_outlined,
+            () => _openTab(1),
+          ),
+          _homeShortcut(
+            'Deliveries',
+            Icons.local_shipping_outlined,
+            () => _openTab(2, deliveriesOnly: true),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            const Expanded(child: DashboardSectionTitle('Inventory')),
+            TextButton(
+              onPressed: () {
+                _inventoryType = 'raw_material';
+                _focusedInventoryId = null;
+                _inventorySearch.clear();
+                _inventoryStatus = 'all';
+                _feedCategory = null;
+                _openTab(3);
+              },
+              child: const Text('View All'),
+            ),
+          ],
+        ),
+        if (inventory.inventoryStatus == LoadStatus.initial ||
+            inventory.inventoryStatus == LoadStatus.loading)
+          const LinearProgressIndicator()
+        else if (inventory.inventoryStatus == LoadStatus.error)
+          FeedTrackEmptyState(
+            inventory.inventoryError ?? 'Unable to load inventory.',
+            retry: inventory.loadInventory,
+          )
+        else if (inventory.items.isEmpty)
+          const FeedTrackEmptyState('No inventory records.')
+        else
+          for (final item in productionInventoryPreview(inventory.items))
+            _buildInventoryPreviewRow(item),
+        if (!loading && !unavailable && summary != null) ...[
+          const SizedBox(height: 12),
+          if (summary.productionToday case final day?) ...[
+            _buildDailyProduction(day),
+            const SizedBox(height: 8),
+          ],
+          FeedTrackKpiCard(
+            label: 'Orders awaiting approval',
+            value: summary.pendingOrders.toString(),
+          ),
+        ],
+        const SizedBox(height: 12),
+        const ProductionBatchPreview(),
+      ],
+    );
+  }
+
+  Widget _buildInventoryPreviewRow(InventoryItem item) {
+    final category = switch (item.itemType) {
+      'raw_material' => 'Raw Material',
+      'feed_product' => 'Finished Feed',
+      _ => item.category,
+    };
+    return Material(
+      color: AppTheme.white,
+      child: Column(
+        children: [
+          ListTile(
+            dense: true,
+            contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+            title: Text(item.name),
+            subtitle: Text(
+              [
+                ?category,
+                if (item.status != null || item.hasReorderLevel)
+                  item.displayStatus,
+              ].join(' · '),
+            ),
+            trailing: Text(
+              '${item.stockQuantity.toStringAsFixed(2)} ${item.unit ?? ''}'
+                  .trim(),
+              style: const TextStyle(
+                color: AppTheme.darkTeal,
+                fontWeight: FontWeight.w700,
               ),
-            );
-          }),
+            ),
+            onTap: () => _openInventoryItem(item),
+          ),
+          const Divider(height: 1),
         ],
       ),
     );
   }
 
-  // --- Views ---
+  String _homeWeight(double kg) {
+    final [whole, ...fraction] = kg
+        .toStringAsFixed(kg == kg.truncateToDouble() ? 0 : 2)
+        .split('.');
+    final grouped = MaterialLocalizations.of(context)
+        .formatDecimal(int.parse(whole));
+    return '$grouped${fraction.isEmpty ? '' : '.${fraction.single}'} kg';
+  }
 
-  Widget _buildHomeView() {
-    final dashboardProvider = context.watch<DashboardProvider>();
-    final orderProvider = context.watch<OrderProvider>();
-    final inventoryProvider = context.watch<InventoryProvider>();
-    final summary = dashboardProvider.productionSummary;
-    final totalProduced =
-        summary?.feedProduced ??
-        _batchRecords.fold<double>(
-          0,
-          (sum, item) => sum + ((item['totalKg'] as num).toDouble()),
+  Widget _homePair(Widget left, Widget right) => LayoutBuilder(
+    builder: (context, constraints) {
+      final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+      if (constraints.maxWidth < 310 * scale) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppTheme.cardGap,
+          children: [left, right],
         );
-    final orderCount =
-        summary?.pendingOrders ?? _orderMaps(orderProvider).length;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text(
-          'Daily Operations Summary',
-          style: TextStyle(
-            fontSize: 22,
-            fontWeight: FontWeight.w900,
-            color: Color(0xFF212121),
-          ),
-        ),
-        const SizedBox(height: 12),
-        Row(
+      }
+      return IntrinsicHeight(
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppTheme.cardGap,
           children: [
-            Expanded(
-              child: _buildSummaryCard(
-                'Feed Produced',
-                '${totalProduced.toStringAsFixed(0)} kg',
-                const Color(0xFF1B5E20),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildSummaryCard(
-                'Orders',
-                '$orderCount',
-                const Color(0xFF0288D1),
-              ),
-            ),
+            Expanded(child: left),
+            Expanded(child: right),
           ],
         ),
-        const SizedBox(height: 20),
-        const Text(
-          'Operational Tasks',
-          style: TextStyle(
-            fontSize: 22,
-            fontWeight: FontWeight.w900,
-            color: Color(0xFF212121),
+      );
+    },
+  );
+
+  Widget _homeShortcut(String label, IconData icon, VoidCallback onPressed) =>
+      ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 54),
+        child: FilledButton(
+          onPressed: onPressed,
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(0, 54),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(8),
+            ),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 21),
+              const SizedBox(width: 7),
+              Flexible(child: Text(label, textAlign: TextAlign.center)),
+            ],
           ),
         ),
-        const SizedBox(height: 12),
-        _buildActionCard(
-          icon: Icons.science_outlined,
-          title: 'Production',
-          onTap: () => setState(() => _activeTabIndex = 1),
-        ),
-        const SizedBox(height: 10),
-        _buildActionCard(
-          icon: Icons.alt_route_outlined,
-          title: 'Deliveries',
-          onTap: () => setState(() => _activeTabIndex = 2),
-        ),
-        const SizedBox(height: 20),
-        const Text(
-          'Critical Inventory Alerts',
-          style: TextStyle(
-            fontSize: 22,
-            fontWeight: FontWeight.w900,
-            color: Color(0xFF212121),
+      );
+
+  Widget _buildEntryView() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Align(
+          alignment: Alignment.centerLeft,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: AppTheme.seaGreen.withValues(alpha: .12),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Text(
+                'Feed Category',
+                style: TextStyle(
+                  color: AppTheme.blackForest,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
           ),
         ),
+        const SizedBox(height: 8),
+        for (final category in _AnimalCategory.values)
+          _FeedNavigationRow(
+            title: category.label,
+            asset: category.animal,
+            onTap: () => _openFeedCategory(category),
+          ),
         const SizedBox(height: 12),
-        _buildCriticalAlerts(inventoryProvider),
+        const ProductionBatchPreview(),
       ],
     );
   }
 
-  Widget _buildEntryView() {
-    final feedProvider = context.watch<FeedProvider>();
-    final feeds = _feedMaps(feedProvider);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text(
-          'Production Batch',
-          style: TextStyle(
-            fontSize: 22,
-            fontWeight: FontWeight.w900,
-            color: Color(0xFF212121),
+  void _openFeedCategory(_AnimalCategory category) {
+    final feeds = context.read<FeedProvider>();
+    final batches = context.read<ProductionBatchProvider>();
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => ChangeNotifierProvider.value(
+          value: feeds,
+          child: _FeedCategoryPage(
+            category: category,
+            batches: batches,
+            onRecorded: _refreshSyncedBatches,
           ),
         ),
-        const SizedBox(height: 4),
-        const Text(
-          'Select a feed product, enter the batch quantity, and compute the raw materials needed from its formulation.',
-          style: TextStyle(fontSize: 13, color: Color(0xFF757575), height: 1.4),
-        ),
-        const SizedBox(height: 16),
-        if (feedProvider.status == LoadStatus.loading)
-          const Center(child: CircularProgressIndicator())
-        else if (feedProvider.status == LoadStatus.error)
-          _buildInlineMessage(feedProvider.error ?? 'Unable to load feeds.')
-        else if (feeds.isEmpty)
-          _buildInlineMessage('No feed products available.')
-        else
-          GridView.builder(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 2,
-              crossAxisSpacing: 12,
-              mainAxisSpacing: 12,
-              childAspectRatio: 0.9,
-            ),
-            itemCount: feeds.length,
-            itemBuilder: (context, index) {
-              final feed = feeds[index];
-              return InkWell(
-                onTap: () => _openBatchModal(feed),
-                borderRadius: BorderRadius.circular(12),
-                child: Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: const Color(0xFFE0E0E0)),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Container(
-                        width: 44,
-                        height: 44,
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF5F5F5),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.all(6),
-                          child: Image.asset(
-                            FeedAssets.animalForCategory(feed['category']),
-                            fit: BoxFit.contain,
-                          ),
-                        ),
-                      ),
-                      const Spacer(),
-                      Text(
-                        feed['name'],
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w900,
-                          color: Color(0xFF212121),
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        feed['category'].toString().toUpperCase(),
-                        style: const TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                          color: Color(0xFF757575),
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        'PHP ${(feed['price'] as num).toStringAsFixed(2)}',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w800,
-                          color: Color(0xFF1B5E20),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              );
-            },
-          ),
-        const SizedBox(height: 24),
-        const Text(
-          'Recent Production Batches',
-          style: TextStyle(
-            fontSize: 22,
-            fontWeight: FontWeight.w900,
-            color: Color(0xFF212121),
-          ),
-        ),
-        const SizedBox(height: 12),
-        ListView.separated(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          itemCount: _batchRecords.length,
-          separatorBuilder: (_, _) => const SizedBox(height: 10),
-          itemBuilder: (context, index) {
-            final record = _batchRecords[index];
-            return Container(
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: const Color(0xFFE0E0E0)),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        record['feedName'],
-                        style: const TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w900,
-                          color: Color(0xFF212121),
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        '${record['quantity']} ${record['unit']} | Total ${record['totalKg']} kg',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: Color(0xFF757575),
-                        ),
-                      ),
-                    ],
-                  ),
-                  Text(
-                    record['persisted'] ? 'SAVED' : 'PENDING',
-                    style: const TextStyle(
-                      color: Color(0xFF1B5E20),
-                      fontWeight: FontWeight.w800,
-                      fontSize: 11,
-                    ),
-                  ),
-                ],
-              ),
-            );
-          },
-        ),
-      ],
+      ),
     );
   }
 
   Widget _buildOrdersView() {
-    final orderProvider = context.watch<OrderProvider>();
-    final orders = _orderMaps(orderProvider);
+    final provider = context.watch<OrderProvider>();
+    final orders = _deliveriesOnly
+        ? provider.orders.where(
+            (order) => order.canConfirmDelivery || order.isDelivered,
+          )
+        : provider.orders;
 
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Text(
-          'Orders Queue',
-          style: TextStyle(
-            fontSize: 22,
-            fontWeight: FontWeight.w900,
-            color: Color(0xFF212121),
-          ),
-        ),
-        const SizedBox(height: 4),
-        const Text(
-          'Orders loaded from the FeedTrack delivery queue.',
-          style: TextStyle(fontSize: 13, color: Color(0xFF757575)),
-        ),
-        const SizedBox(height: 16),
-        if (orderProvider.status == LoadStatus.loading)
+        _offlineRecordsNotice(),
+        if (provider.status == LoadStatus.loading && provider.orders.isEmpty)
           const Center(child: CircularProgressIndicator())
-        else if (orderProvider.status == LoadStatus.error)
-          _buildInlineMessage(orderProvider.error ?? 'Unable to load orders.')
+        else if (provider.status == LoadStatus.error)
+          FeedTrackEmptyState(
+            provider.error ?? 'Unable to load orders.',
+            retry: provider.loadOrders,
+          )
         else if (orders.isEmpty)
-          _buildInlineMessage('No orders in the queue.')
-        else
-          ListView.separated(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            itemCount: orders.length,
-            separatorBuilder: (_, _) => const SizedBox(height: 10),
-            itemBuilder: (context, index) {
-              final order = orders[index];
-              return InkWell(
-                onTap: () => _openOrderModal(order),
-                borderRadius: BorderRadius.circular(8),
-                child: Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: const Color(0xFFE0E0E0)),
-                  ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              order['orderNumber'],
-                              style: const TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w900,
-                                color: Color(0xFF212121),
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              order['customerName'],
-                              style: const TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                                color: Color(0xFF757575),
-                              ),
-                            ),
-                            Text(
-                              '${order['feedName']} | ${order['quantity']} ${order['unit']}',
-                              style: const TextStyle(
-                                fontSize: 12,
-                                color: Color(0xFF757575),
-                              ),
-                            ),
-                          ],
+          FeedTrackEmptyState(
+            _deliveriesOnly
+                ? 'No applicable deliveries.'
+                : 'No orders in the queue.',
+          ),
+        for (final order in orders)
+          FeedTrackRecordCard(
+            title: order.orderNumber,
+            subtitle: [
+              order.customerName,
+              for (final item in order.items)
+                '${item.feedName}: ${item.quantity.toStringAsFixed(2)} ${item.unit ?? ''}'
+                    .trim(),
+              if (order.orderDate != null) order.orderDate!,
+            ].join('\n'),
+            leading: const Icon(Icons.receipt_long_outlined),
+            statuses: feedTrackOrderBadges(order),
+            onTap: () => Navigator.of(context).push<void>(
+              MaterialPageRoute(
+                builder: (detailsContext) => OrderDetailsScreen(
+                  orderId: order.id,
+                  service: provider.orderService,
+                  actions: (current, reload) => ListenableBuilder(
+                    listenable: Listenable.merge([provider, _orderFlowBusy]),
+                    builder: (detailContext, _) {
+                      if (!current.canConfirmDelivery &&
+                          current.orderStatus != 'pending') {
+                        return const SizedBox.shrink();
+                      }
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 16),
+                        child: FilledButton(
+                          onPressed:
+                              _orderFlowBusy.value ||
+                                  provider.actionStatus == LoadStatus.loading
+                              ? null
+                              : () => _updateOrder(
+                                  detailsContext,
+                                  current,
+                                  reload,
+                                ),
+                          child: _orderFlowBusy.value
+                              ? const SizedBox.square(
+                                  dimension: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    semanticsLabel: 'Updating order',
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : Text(
+                                  current.canConfirmDelivery
+                                      ? 'Confirm delivery'
+                                      : 'Approve order',
+                                ),
                         ),
-                      ),
-                      Row(
-                        children: [
-                          Text(
-                            order['status'].toString().toUpperCase(),
-                            style: const TextStyle(
-                              color: Color(0xFF1B5E20),
-                              fontWeight: FontWeight.w800,
-                              fontSize: 11,
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          const Icon(
-                            Icons.chevron_right,
-                            color: Color(0xFF757575),
-                            size: 18,
-                          ),
-                        ],
-                      ),
-                    ],
+                      );
+                    },
                   ),
                 ),
-              );
-            },
+              ),
+            ),
           ),
       ],
     );
   }
 
-  Widget _buildInventoryView() {
-    final inventoryProvider = context.watch<InventoryProvider>();
-    final items = _showLowStockOnly
-        ? inventoryProvider.items.where((item) => item.isCritical).toList()
-        : inventoryProvider.items;
+  Widget _offlineRecordsNotice() {
+    final offline = context.watch<OfflineSync?>()?.reads.offline == true;
+    return offline
+        ? const Padding(
+            padding: EdgeInsets.only(bottom: 8),
+            child: Text('Offline · Records may be out of date.'),
+          )
+        : const SizedBox.shrink();
+  }
 
+  String _stockStatus(InventoryItem item) => switch (item.status) {
+    'in_stock' || 'low_stock' || 'out_of_stock' => item.status!,
+    _ when item.stockQuantity <= 0 => 'out_of_stock',
+    _ when item.isCritical => 'low_stock',
+    _ => 'in_stock',
+  };
+
+  Widget _buildInventoryView() {
+    final inventory = context.watch<InventoryProvider>();
+    final search = _inventorySearch.text.trim().toLowerCase();
+    final finished = _inventoryType == 'feed_product';
+    final categories =
+        inventory.items
+            .where((item) => item.itemType == 'feed_product')
+            .map((item) => item.category?.trim())
+            .nonNulls
+            .where((category) => category.isNotEmpty)
+            .toSet()
+            .toList()
+          ..sort();
+    final category = categories.contains(_feedCategory) ? _feedCategory : null;
+    final items = inventory.items.where(
+      (item) =>
+          item.itemType == _inventoryType &&
+          (_focusedInventoryId == null || item.id == _focusedInventoryId) &&
+          (_inventoryStatus == 'all' ||
+              _stockStatus(item) == _inventoryStatus) &&
+          (!finished ||
+              category == null ||
+              item.category?.trim() == category) &&
+          (search.isEmpty ||
+              [
+                item.name,
+                item.category,
+                item.density,
+                item.supplierName,
+              ].nonNulls.any((value) => value.toLowerCase().contains(search))),
+    );
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Text(
-          'Inventory Records',
-          style: TextStyle(
-            fontSize: 22,
-            fontWeight: FontWeight.w900,
-            color: Color(0xFF212121),
+        TextField(
+          controller: _inventorySearch,
+          onChanged: (_) => setState(() => _focusedInventoryId = null),
+          decoration: InputDecoration(
+            labelText: 'Search inventory',
+            prefixIcon: const Icon(Icons.search),
+            suffixIcon: _inventorySearch.text.isEmpty
+                ? null
+                : IconButton(
+                    tooltip: 'Clear inventory search',
+                    onPressed: () => setState(() {
+                      _inventorySearch.clear();
+                      _focusedInventoryId = null;
+                    }),
+                    icon: const Icon(Icons.clear),
+                  ),
           ),
         ),
-        const SizedBox(height: 4),
-        const Text(
-          'Review raw-material and finished-feed inventory from Laravel.',
-          style: TextStyle(fontSize: 13, color: Color(0xFF757575)),
+        const SizedBox(height: 10),
+        SegmentedButton<String>(
+          expandedInsets: EdgeInsets.zero,
+          showSelectedIcon: false,
+          segments: const [
+            ButtonSegment(value: 'raw_material', label: Text('Raw Materials')),
+            ButtonSegment(value: 'feed_product', label: Text('Finished Feeds')),
+          ],
+          selected: {_inventoryType},
+          onSelectionChanged: (selected) => setState(() {
+            _inventoryType = selected.single;
+            _focusedInventoryId = null;
+          }),
+          style: ButtonStyle(
+            backgroundColor: WidgetStateProperty.resolveWith(
+              (state) => state.contains(WidgetState.selected)
+                  ? AppTheme.blackForest
+                  : AppTheme.platinum,
+            ),
+            foregroundColor: WidgetStateProperty.resolveWith(
+              (state) => state.contains(WidgetState.selected)
+                  ? AppTheme.white
+                  : AppTheme.blackForest,
+            ),
+            minimumSize: const WidgetStatePropertyAll(Size(0, 44)),
+            padding: const WidgetStatePropertyAll(
+              EdgeInsets.symmetric(horizontal: 8),
+            ),
+          ),
         ),
-        const SizedBox(height: 12),
-        FilterChip(
-          label: const Text('Low stock only'),
-          selected: _showLowStockOnly,
-          selectedColor: AppTheme.yellowGreen.withValues(alpha: 0.35),
-          checkmarkColor: AppTheme.blackForest,
-          onSelected: (selected) {
-            setState(() => _showLowStockOnly = selected);
-          },
-        ),
-        const SizedBox(height: 12),
-        if (inventoryProvider.inventoryStatus == LoadStatus.loading)
-          const Center(child: CircularProgressIndicator())
-        else if (inventoryProvider.inventoryStatus == LoadStatus.error)
-          _buildInlineMessage(
-            inventoryProvider.inventoryError ?? 'Unable to load inventory.',
-          )
-        else if (items.isEmpty)
-          _buildInlineMessage(
-            _showLowStockOnly
-                ? 'No low-stock inventory records.'
-                : 'No inventory records available.',
-          )
-        else
-          ListView.separated(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            itemCount: items.length,
-            separatorBuilder: (_, _) => const SizedBox(height: 10),
-            itemBuilder: (context, index) {
-              final item = items[index];
-              final accent = item.isCritical
-                  ? Colors.red.shade700
-                  : AppTheme.seaGreen;
-
-              return Container(
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: const Color(0xFFE0E0E0)),
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            item.name,
-                            style: const TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w900,
-                              color: Color(0xFF212121),
-                            ),
-                          ),
-                          Text(
-                            '${item.stockQuantity.toStringAsFixed(2)} ${item.unit ?? ''} | Reorder ${item.reorderLevel.toStringAsFixed(2)}',
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: Color(0xFF757575),
-                            ),
-                          ),
-                        ],
-                      ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: DropdownButtonFormField<String>(
+                key: ValueKey(_inventoryStatus),
+                initialValue: _inventoryStatus,
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Stock Status'),
+                items: const [
+                  DropdownMenuItem(value: 'all', child: Text('All Stock')),
+                  DropdownMenuItem(value: 'in_stock', child: Text('In Stock')),
+                  DropdownMenuItem(
+                    value: 'low_stock',
+                    child: Text('Low Stock'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'out_of_stock',
+                    child: Text('Out of Stock'),
+                  ),
+                ],
+                onChanged: (value) => setState(() {
+                  _inventoryStatus = value ?? 'all';
+                  _focusedInventoryId = null;
+                }),
+              ),
+            ),
+            if (finished && categories.isNotEmpty) ...[
+              const SizedBox(width: 8),
+              Expanded(
+                child: DropdownButtonFormField<String>(
+                  key: ValueKey(category),
+                  initialValue: category ?? '',
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'Feed Category'),
+                  items: [
+                    const DropdownMenuItem(
+                      value: '',
+                      child: Text('All Categories'),
                     ),
-                    Text(
-                      item.displayStatus,
-                      style: TextStyle(
-                        color: accent,
-                        fontWeight: FontWeight.w900,
-                        fontSize: 11,
+                    for (final name in categories)
+                      DropdownMenuItem(
+                        value: name,
+                        child: Text(name, overflow: TextOverflow.ellipsis),
                       ),
-                    ),
                   ],
+                  onChanged: (value) => setState(() {
+                    _feedCategory = value == '' ? null : value;
+                    _focusedInventoryId = null;
+                  }),
                 ),
-              );
-            },
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 12),
+        _offlineRecordsNotice(),
+        if (inventory.inventoryStatus == LoadStatus.error)
+          FeedTrackEmptyState(
+            inventory.inventoryError ?? 'Unable to load inventory.',
+            retry: _refreshInventory,
+          )
+        else if (inventory.inventoryStatus == LoadStatus.loading &&
+            inventory.items.isEmpty)
+          const LinearProgressIndicator()
+        else if (items.isEmpty)
+          const FeedTrackEmptyState('No matching inventory records.'),
+        for (final item in items)
+          FeedTrackRecordCard(
+            title: item.name,
+            leading: Icon(
+              finished ? Icons.inventory_2_outlined : Icons.grain,
+              color: AppTheme.darkTeal,
+            ),
+            subtitle: [
+              if (finished) ...[
+                ?item.category,
+                ?item.density,
+              ] else
+                ?item.supplierName,
+              if (item.hasReorderLevel)
+                'Reorder threshold ${item.reorderLevel.toStringAsFixed(2)} ${item.unit ?? ''}'
+                    .trim(),
+            ].join(' · '),
+            value: '${item.stockQuantity.toStringAsFixed(2)} ${item.unit ?? ''}'
+                .trim(),
+            statuses: [FeedTrackStatusBadge(_stockStatus(item))],
+            onTap: () => _openInventoryDetails(item),
           ),
       ],
     );
+  }
+
+  Future<void> _refreshInventory() {
+    final inventory = context.read<InventoryProvider>();
+    return Future.wait([
+      inventory.loadInventory(),
+      inventory.loadCriticalAlerts(),
+    ]);
+  }
+
+  Future<void> _openInventoryDetails(InventoryItem item) => showDialog<void>(
+    context: context,
+    builder: (context) => FeedTrackDetailDialog(
+      title: Text(item.name),
+      content: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (item.category case final category?) Text(category),
+          if (item.density case final density?) Text(density),
+          if (item.supplierName case final supplier?)
+            Text('Supplier: $supplier'),
+          Text(
+            'Current stock ${item.stockQuantity.toStringAsFixed(2)} ${item.unit ?? ''}',
+          ),
+          if (item.hasReorderLevel)
+            Text(
+              'Reorder threshold ${item.reorderLevel.toStringAsFixed(2)} ${item.unit ?? ''}',
+            ),
+          if (item.lastUpdated case final updated?) Text('Updated $updated'),
+          const SizedBox(height: 8),
+          FeedTrackStatusBadge(item.status ?? item.displayStatus),
+        ],
+      ),
+    ),
+  );
+
+  Future<void> _showStockNotifications() async {
+    final inventory = context.read<InventoryProvider>();
+    final selected = await showModalBottomSheet<InventoryItem>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) => SafeArea(
+        child: FractionallySizedBox(
+          heightFactor: 0.65,
+          child: ListenableBuilder(
+            listenable: inventory,
+            builder: (context, _) => Column(
+              children: [
+                ListTile(
+                  title: const Text('Stock Notifications'),
+                  trailing: IconButton(
+                    tooltip: 'Refresh stock notifications',
+                    onPressed: inventory.loadCriticalAlerts,
+                    icon: const Icon(Icons.refresh),
+                  ),
+                  leading: IconButton(
+                    tooltip: 'Close notifications',
+                    onPressed: () => Navigator.of(sheetContext).pop(),
+                    icon: const Icon(Icons.close),
+                  ),
+                ),
+                if (inventory.alertStatus == LoadStatus.initial ||
+                    inventory.alertStatus == LoadStatus.loading)
+                  const Center(child: CircularProgressIndicator())
+                else if (inventory.alertStatus == LoadStatus.error)
+                  _buildInlineMessage(
+                    inventory.alertError ??
+                        'Unable to load stock notifications.',
+                  )
+                else if (inventory.criticalAlerts.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Text('No stock notifications.'),
+                  )
+                else
+                  Expanded(
+                    child: ListView(
+                      children: [
+                        for (final item in inventory.criticalAlerts)
+                          ListTile(
+                            title: Text(item.name),
+                            subtitle: Text(
+                              [
+                                '${item.stockQuantity.toStringAsFixed(2)} ${item.unit ?? ''} available',
+                                if (item.hasReorderLevel)
+                                  'Reorder threshold ${item.reorderLevel.toStringAsFixed(2)} ${item.unit ?? ''}',
+                                item.displayStatus,
+                              ].join(' · '),
+                            ),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: () => Navigator.of(sheetContext).pop(item),
+                          ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (!mounted || selected == null) return;
+    _openInventoryItem(selected, lowStockOnly: true);
+  }
+
+  void _openInventoryItem(InventoryItem item, {bool lowStockOnly = false}) {
+    _inventoryType = item.itemType == 'feed_product'
+        ? 'feed_product'
+        : 'raw_material';
+    _focusedInventoryId = item.id;
+    _inventorySearch.text = item.name;
+    _inventoryStatus = lowStockOnly ? _stockStatus(item) : 'all';
+    _feedCategory = null;
+    _openTab(3);
   }
 
   Widget _buildReportsView() {
     final dashboardProvider = context.watch<DashboardProvider>();
-    final summary = dashboardProvider.productionSummary;
-    final totalProduced =
-        summary?.feedProduced ??
-        _batchRecords.fold<double>(
-          0,
-          (sum, item) => sum + ((item['totalKg'] as num).toDouble()),
-        );
-    final batchCount = summary?.productionBatches ?? _batchRecords.length;
-
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Text(
-          'Production Summary',
-          style: TextStyle(
-            fontSize: 22,
-            fontWeight: FontWeight.w900,
-            color: Color(0xFF212121),
+        PopupMenuButton<Object>(
+          tooltip: 'Report Period',
+          position: PopupMenuPosition.under,
+          onSelected: (value) =>
+              _selectReport(value is ReportPeriod ? value : null),
+          itemBuilder: (_) => [
+            const PopupMenuItem(value: 'all', child: Text('All Time')),
+            for (final period in ReportPeriod.values)
+              PopupMenuItem(value: period, child: Text(period.label)),
+          ],
+          child: ListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Report Period'),
+            subtitle: Text(_reportPeriod?.label ?? 'All Time'),
+            trailing: const Icon(Icons.arrow_drop_down),
           ),
         ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: _buildSummaryCard(
-                'Batches',
-                '$batchCount',
-                const Color(0xFF1B5E20),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildSummaryCard(
-                'Produced',
-                '${totalProduced.toStringAsFixed(0)} kg',
-                const Color(0xFF0288D1),
-              ),
-            ),
-          ],
+        FutureBuilder<DashboardSummary>(
+          future: _productionReport,
+          builder: (context, snapshot) {
+            if (_reportPeriod == null) {
+              return _buildReportSummary(dashboardProvider.productionSummary);
+            }
+            if (snapshot.connectionState != ConnectionState.done) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            if (snapshot.hasError) {
+              return FeedTrackEmptyState(
+                snapshot.error.toString(),
+                retry: _refreshProductionReport,
+              );
+            }
+            return _buildReportSummary(snapshot.data);
+          },
         ),
       ],
     );
   }
 
+  Future<void> _selectReport(ReportPeriod? period) async {
+    final query = await period?.select(context);
+    if (!mounted || (period != null && query == null)) return;
+    final service = context.read<DashboardProvider>().dashboardService;
+    setState(() {
+      _reportPeriod = period;
+      _reportQuery = query;
+      _productionReport = query == null
+          ? null
+          : service.getProductionPeriod(query);
+    });
+  }
+
+  Future<void> _refreshProductionReport() async {
+    if (_reportQuery case final query?) {
+      final request = context
+          .read<DashboardProvider>()
+          .dashboardService
+          .getProductionPeriod(query);
+      setState(() => _productionReport = request);
+      await request.then<void>((_) {}, onError: (Object _) {});
+    } else {
+      await context.read<DashboardProvider>().loadProductionSummary();
+    }
+  }
+
+  Widget _buildReportSummary(DashboardSummary? summary) {
+    final dashboardProvider = context.watch<DashboardProvider>();
+    final inventory = context.watch<InventoryProvider>();
+    final alerts = inventory.criticalAlerts.where(
+      (item) => item.itemType == 'raw_material',
+    );
+    final usageByUnit = <String, double>{};
+    for (final row in summary?.rawMaterialUsage ?? []) {
+      final unit = row.unit?.trim();
+      final quantity = double.tryParse(row.quantity);
+      if (unit == null ||
+          unit.isEmpty ||
+          quantity == null ||
+          !quantity.isFinite) {
+        continue;
+      }
+      usageByUnit.update(
+        unit,
+        (total) => total + quantity,
+        ifAbsent: () => quantity,
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'Production Summary',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Refresh production summary',
+              onPressed: () {
+                _refreshProductionReport();
+                inventory.loadInventory();
+                inventory.loadCriticalAlerts();
+              },
+              icon: const Icon(Icons.refresh),
+            ),
+          ],
+        ),
+        if (_reportPeriod == null) _buildSummaryStatus(dashboardProvider),
+        if (summary != null) ...[
+          if (summary.periodStart != null && summary.periodEnd != null)
+            Text('${summary.periodStart} to ${summary.periodEnd} (PHT)'),
+          FeedTrackKpiGrid(
+            values: [
+              ('Produced', _weightLabel(summary.feedProduced)),
+              ('Batches', summary.productionBatches.toString()),
+              for (final total in usageByUnit.entries)
+                (
+                  'Materials consumed',
+                  '${total.value.toStringAsFixed(2)} ${total.key}',
+                ),
+              if (summary.completedDeliveries case final count?)
+                ('Completed Deliveries', count.toString()),
+              if (inventory.alertStatus == LoadStatus.success ||
+                  inventory.alertStatus == LoadStatus.empty)
+                ('Low-Stock Materials', alerts.length.toString()),
+            ],
+          ),
+          FeedTrackMetrics(
+            'Production by Category',
+            summary.productionCategories,
+            format: _weightLabel,
+          ),
+          if ((_reportPeriod == null ? summary.productionToday : null)
+              case final day?) ...[
+            _buildDailyProduction(day),
+            _buildMaterialUsage(
+              'Daily Raw Material Usage',
+              day.materialUsage,
+              day.missingSnapshots,
+            ),
+          ],
+          FeedTrackMetrics(
+            _reportPeriod == null
+                ? 'Production by Date · Last 14 Days'
+                : 'Production by Date',
+            summary.dailyProduction,
+            format: _weightLabel,
+          ),
+          _buildMaterialUsage(
+            'Recorded Raw Material Usage',
+            summary.rawMaterialUsage,
+            summary.missingMaterialSnapshots,
+          ),
+          _buildStockSummary(inventory),
+          const Text(
+            'Low-Stock Materials',
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+          ),
+          if (inventory.alertStatus == LoadStatus.error)
+            _buildInlineMessage('Unable to load inventory alerts.')
+          else if (inventory.alertStatus == LoadStatus.loading)
+            const Center(child: CircularProgressIndicator())
+          else if (alerts.isEmpty)
+            _buildInlineMessage('No low-stock materials.')
+          else
+            for (final item in alerts)
+              FeedTrackRecordCard(
+                title: item.name,
+                value: '${item.stockQuantity} ${item.unit ?? ''}',
+                statuses: [
+                  FeedTrackStatusBadge(item.displayStatus.toLowerCase()),
+                ],
+              ),
+        ],
+      ],
+    );
+  }
+
+  String _weightLabel(double kg) =>
+      '${kg.toStringAsFixed(kg == kg.truncateToDouble() ? 0 : 2)} kg';
+
+  Widget _buildDailyProduction(ProductionDaySummary day) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Text(
+        'Daily Production (${day.date})',
+        style: Theme.of(context).textTheme.titleMedium,
+      ),
+      FeedTrackKpiGrid(
+        values: [
+          ('Daily Output', _weightLabel(day.kilograms)),
+          ('Daily Batches', day.batches.toString()),
+        ],
+      ),
+    ],
+  );
+
+  Widget _buildMaterialUsage(
+    String title,
+    List<ProductionMaterialUsage>? rows,
+    int missingSnapshots,
+  ) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Text(title, style: Theme.of(context).textTheme.titleMedium),
+      if (rows == null)
+        _buildInlineMessage('Material usage summary unavailable.')
+      else if (rows.isEmpty)
+        _buildInlineMessage('No recorded material deductions.')
+      else
+        for (final row in rows)
+          FeedTrackRecordCard(
+            title: row.name ?? 'Material name unavailable',
+            value: '${row.quantity} ${row.unit ?? ''}',
+          ),
+      if (missingSnapshots > 0)
+        Text(
+          'Material usage is missing for $missingSnapshots recorded batches.',
+        ),
+    ],
+  );
+
+  Widget _buildStockSummary(InventoryProvider inventory) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Text(
+        'Inventory Snapshot',
+        style: Theme.of(context).textTheme.titleMedium,
+      ),
+      const Text('Current stock · independent of report dates'),
+      switch (inventory.inventoryStatus) {
+        LoadStatus.initial ||
+        LoadStatus.loading => const LinearProgressIndicator(),
+        LoadStatus.error => FeedTrackEmptyState(
+          inventory.inventoryError ?? 'Unable to load inventory.',
+          retry: inventory.loadInventory,
+        ),
+        LoadStatus.empty => _buildInlineMessage('No inventory records.'),
+        LoadStatus.success => FeedTrackKpiGrid(
+          values: [
+            (
+              'Raw Material Records',
+              inventory.items
+                  .where((item) => item.itemType == 'raw_material')
+                  .length
+                  .toString(),
+            ),
+            (
+              'Finished Feed Records',
+              inventory.items
+                  .where((item) => item.itemType == 'feed_product')
+                  .length
+                  .toString(),
+            ),
+          ],
+        ),
+      },
+    ],
+  );
+
+  Widget _buildSummaryStatus(DashboardProvider provider) {
+    return switch (provider.productionStatus) {
+      LoadStatus.initial ||
+      LoadStatus.loading => const Center(child: CircularProgressIndicator()),
+      LoadStatus.error => _buildInlineMessage(
+        provider.productionError ?? 'Unable to load the production summary.',
+      ),
+      _ => const SizedBox.shrink(),
+    };
+  }
+
   Widget _buildProfileView() {
     final user = context.watch<AuthProvider>().user;
+    final sync = context.watch<OfflineSync?>();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text(
-          'Production Profile',
-          style: TextStyle(
-            fontSize: 22,
-            fontWeight: FontWeight.w900,
-            color: Color(0xFF212121),
-          ),
-        ),
-        const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: const Color(0xFFE0E0E0)),
-          ),
+        FeedTrackSurface(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                'FULL NAME',
+                'Full Name',
                 style: TextStyle(
                   fontSize: 11,
                   fontWeight: FontWeight.w800,
-                  color: Color(0xFF1B5E20),
+                  color: AppTheme.darkTeal,
                 ),
               ),
               const SizedBox(height: 2),
@@ -1140,16 +1222,16 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
                 style: const TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w700,
-                  color: Color(0xFF212121),
+                  color: AppTheme.darkTeal,
                 ),
               ),
               const SizedBox(height: 12),
               const Text(
-                'ROLE',
+                'Role',
                 style: TextStyle(
                   fontSize: 11,
                   fontWeight: FontWeight.w800,
-                  color: Color(0xFF1B5E20),
+                  color: AppTheme.darkTeal,
                 ),
               ),
               const SizedBox(height: 2),
@@ -1158,12 +1240,18 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
                 style: TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w700,
-                  color: Color(0xFF212121),
+                  color: AppTheme.darkTeal,
                 ),
               ),
             ],
           ),
         ),
+        if (sync != null && sync.reads.scope != null)
+          TextButton.icon(
+            onPressed: () => showSyncCenter(context, sync),
+            icon: const Icon(Icons.sync),
+            label: const Text('Sync Center'),
+          ),
         const SizedBox(height: 20),
         TextButton(
           style: TextButton.styleFrom(
@@ -1184,173 +1272,108 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
 
   // --- Helper Layout Widgets ---
 
-  Widget _buildCriticalAlerts(InventoryProvider inventoryProvider) {
-    if (inventoryProvider.alertStatus == LoadStatus.loading) {
-      return const Center(child: CircularProgressIndicator());
-    }
-
-    if (inventoryProvider.alertStatus == LoadStatus.error) {
-      return _buildInlineMessage(
-        inventoryProvider.alertError ?? 'Unable to load inventory alerts.',
-      );
-    }
-
-    if (inventoryProvider.criticalAlerts.isEmpty) {
-      return _buildInlineMessage('No critical inventory alerts.');
-    }
-
-    return Column(
-      children: inventoryProvider.criticalAlerts
-          .take(3)
-          .map(_buildCriticalAlertCard)
-          .toList(growable: false),
-    );
+  Future<void> _refreshSyncedBatches() {
+    _refreshRequested = true;
+    return _refreshFlight ??= Future<void>.microtask(_refreshProductionData)
+        .whenComplete(() => _refreshFlight = null);
   }
 
-  Widget _buildCriticalAlertCard(InventoryItem item) {
-    final accentColor = item.status == 'out_of_stock'
-        ? Colors.red
-        : Colors.orange;
+  Future<void> _refreshProductionData() async {
+    // A sync completed during a reconnect refresh needs a fresh, later read.
+    while (mounted && _refreshRequested) {
+      _refreshRequested = false;
+      await Future.wait([
+        context.read<FeedProvider>().reloadFeedsAfterAction(),
+        context.read<ProductionBatchProvider>().reloadHistoryAfterAction(),
+        context.read<InventoryProvider>().reloadInventoryAfterAction(),
+        context.read<InventoryProvider>().reloadAlertsAfterAction(),
+        context.read<DashboardProvider>().reloadProductionSummaryAfterAction(),
+      ]);
+    }
+  }
 
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
+  Widget _buildInlineMessage(String message) => FeedTrackEmptyState(message);
+
+  Widget _summaryCard({
+    required String label,
+    required String caption,
+    required String? value,
+    required IconData icon,
+    required Color tint,
+    required Color color,
+    required bool loading,
+  }) => Material(
+    key: ValueKey('production-home-$label'),
+    color: tint,
+    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+    child: Padding(
       padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        border: Border(
-          left: BorderSide(color: accentColor, width: 4),
-          top: const BorderSide(color: Color(0xFFE0E0E0)),
-          right: const BorderSide(color: Color(0xFFE0E0E0)),
-          bottom: const BorderSide(color: Color(0xFFE0E0E0)),
-        ),
-      ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+          Icon(icon, color: color, size: 27),
+          const SizedBox(height: 7),
+          Text(
+            label,
+            style: TextStyle(color: color, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 3),
+          if (loading)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 8),
+              child: LinearProgressIndicator(semanticsLabel: 'Loading metric'),
+            )
+          else
+            Text(
+              value ?? 'Unavailable',
+              style: TextStyle(
+                color: color,
+                fontSize: value == null ? 14 : 24,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          const SizedBox(height: 3),
+          Text(caption, style: Theme.of(context).textTheme.bodySmall),
+        ],
+      ),
+    ),
+  );
+
+  Widget _buildConnectionNotice(OfflineConnection connection) {
+    final online = connection == OfflineConnection.online;
+    final foreground = online ? AppTheme.blackForest : const Color(0xFF703C00);
+    return IgnorePointer(
+      child: Semantics(
+        liveRegion: true,
+        child: Material(
+          elevation: 2,
+          color: online ? const Color(0xFFDDF3E8) : const Color(0xFFFFF1D7),
+          borderRadius: BorderRadius.circular(8),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
               children: [
-                Text(
-                  item.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w900,
-                    color: Color(0xFF212121),
-                  ),
+                Icon(
+                  online ? Icons.check_circle : Icons.warning_amber_rounded,
+                  color: online ? AppTheme.seaGreen : foreground,
+                  size: 21,
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  'Current stock: ${item.stockQuantity.toStringAsFixed(2)} ${item.unit ?? ''}',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: Color(0xFF757575),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    online
+                        ? 'Connected to FeedTrack'
+                        : 'You are offline. Some data may be outdated.',
+                    style: TextStyle(
+                      color: foreground,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ],
             ),
           ),
-          const SizedBox(width: 12),
-          Text(
-            item.displayStatus,
-            style: TextStyle(
-              color: accentColor,
-              fontWeight: FontWeight.w800,
-              fontSize: 12,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildInlineMessage(String message) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: const Color(0xFFE0E0E0)),
-      ),
-      child: Text(
-        message,
-        textAlign: TextAlign.center,
-        style: const TextStyle(
-          color: Color(0xFF757575),
-          fontWeight: FontWeight.w700,
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSummaryCard(String title, String value, Color accentColor) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFE0E0E0)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            title,
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w700,
-              color: Color(0xFF757575),
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 22,
-              fontWeight: FontWeight.w900,
-              color: accentColor,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildActionCard({
-    required IconData icon,
-    required String title,
-    required VoidCallback onTap,
-  }) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(12),
-      child: Container(
-        padding: const EdgeInsets.all(16),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: const Color(0xFFE0E0E0)),
-        ),
-        child: Row(
-          children: [
-            Icon(icon, color: const Color(0xFF1B5E20), size: 24),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                title,
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w800,
-                  color: Color(0xFF212121),
-                ),
-              ),
-            ),
-            const Icon(Icons.chevron_right, color: Color(0xFF757575)),
-          ],
         ),
       ),
     );
@@ -1358,111 +1381,295 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final views = [
-      _buildHomeView(),
-      _buildEntryView(),
-      _buildOrdersView(),
-      _buildInventoryView(),
-      _buildReportsView(),
-      _buildProfileView(),
-    ];
+    final alerts = context.watch<InventoryProvider>().criticalAlerts;
+    final manager = context.watch<OfflineSync?>();
+    final title = switch (_activeTabIndex) {
+      0 => 'Home',
+      1 => 'Production',
+      2 => _deliveriesOnly ? 'Deliveries' : 'Orders',
+      3 => 'Inventory',
+      4 => 'Reports',
+      _ => 'Profile',
+    };
+    final notice = _connectionNotice;
+    final view = switch (_activeTabIndex) {
+      0 => _buildHomeView(),
+      1 => _buildEntryView(),
+      2 => _buildOrdersView(),
+      3 => _buildInventoryView(),
+      4 => _buildReportsView(),
+      _ => _buildProfileView(),
+    };
+    final Future<void> Function()? refresh = switch (_activeTabIndex) {
+      1 => context.read<ProductionBatchProvider>().loadHistory,
+      2 => context.read<OrderProvider>().loadOrders,
+      3 => _refreshInventory,
+      4 => () async {
+        await Future.wait([
+          _refreshProductionReport(),
+          context.read<InventoryProvider>().loadCriticalAlerts(),
+        ]);
+      },
+      _ => null,
+    };
+    final scroll = SingleChildScrollView(
+      key: ValueKey(_activeTabIndex),
+      physics: refresh == null ? null : const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+      child: view,
+    );
 
     return Scaffold(
-      backgroundColor: AppTheme.blackForest,
-      body: SafeArea(
-        child: Column(
-          children: [
-            // Header User Card
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-              color: AppTheme.blackForest,
-              child: Row(
-                children: [
-                  const CircleAvatar(
-                    backgroundColor: Colors.white24,
-                    child: Icon(Icons.person, color: Colors.white),
-                  ),
-                  const SizedBox(width: 12),
-                  const Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Production Staff',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                      Text(
-                        'FeedTrack Mill Operations',
-                        style: TextStyle(color: Colors.white70, fontSize: 12),
-                      ),
-                    ],
-                  ),
-                ],
+      backgroundColor: AppTheme.platinum,
+      appBar: DashboardIdentityHeader(
+        textScale: MediaQuery.textScalerOf(context).scale(16) / 16,
+        key: const ValueKey('production-header'),
+        identity: 'Production Staff',
+        subtitle: 'FeedTrack Mill Operations',
+        avatar: const CircleAvatar(
+          backgroundColor: Colors.white24,
+          child: Icon(Icons.person, color: AppTheme.white),
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Stock Notifications',
+            onPressed: _showStockNotifications,
+            icon: Badge(
+              isLabelVisible: alerts.isNotEmpty,
+              label: Text('${alerts.length}'),
+              child: const Icon(Icons.notifications_outlined),
+            ),
+          ),
+        ],
+      ),
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SafeArea(
+            top: false,
+            bottom: false,
+            child: DashboardPageTitle(
+              title: title,
+              action: IconButton(
+                tooltip: _syncingHome ? 'Synchronizing' : 'Synchronize',
+                color: AppTheme.blackForest,
+                onPressed: manager?.reads.scope == null || _syncingHome
+                    ? null
+                    : () => _syncNow(manager!),
+                icon: _syncingHome
+                    ? const SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.sync),
               ),
             ),
-
-            // Main Stage Sheet
-            Expanded(
-              child: Container(
-                width: double.infinity,
-                decoration: const BoxDecoration(
-                  color: AppTheme.platinum,
-                  borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-                ),
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.all(20),
-                  child: views[_activeTabIndex],
+          ),
+          OfflineSyncBanner(
+            visible: manager?.reads.offline == true,
+            showSyncAction: false,
+            onConnectionChanged: _showConnectionNotice,
+            onSynchronized: _refreshSyncedBatches,
+            onReconnect: _refreshSyncedBatches,
+          ),
+          Expanded(
+            child: Container(
+              key: const ValueKey('production-content'),
+              color: AppTheme.platinum,
+              child: SafeArea(
+                top: false,
+                bottom: false,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    if (refresh == null)
+                      scroll
+                    else
+                      DashboardRefresh(
+                        key: ValueKey(_activeTabIndex),
+                        onRefresh: refresh,
+                        child: scroll,
+                      ),
+                    if (notice != null)
+                      Positioned(
+                        top: 4,
+                        left: 16,
+                        right: 16,
+                        child: _buildConnectionNotice(notice),
+                      ),
+                  ],
                 ),
               ),
+            ),
+          ),
+        ],
+      ),
+
+      bottomNavigationBar: DecoratedBox(
+        decoration: BoxDecoration(
+          border: Border(
+            top: BorderSide(
+              color: Theme.of(context).colorScheme.outlineVariant,
+            ),
+          ),
+        ),
+        position: DecorationPosition.foreground,
+        child: BottomNavigationBar(
+          currentIndex: _activeTabIndex,
+          onTap: _openTab,
+          elevation: 0,
+          iconSize: 22,
+          selectedFontSize: 11,
+          unselectedFontSize: 11,
+          showUnselectedLabels: true,
+          type: BottomNavigationBarType.fixed,
+          items: const [
+            BottomNavigationBarItem(
+              icon: Icon(Icons.home_outlined),
+              activeIcon: Icon(Icons.home),
+              label: 'Home',
+            ),
+            BottomNavigationBarItem(
+              icon: Icon(Icons.science_outlined),
+              activeIcon: Icon(Icons.science_outlined),
+              label: 'Production',
+            ),
+            BottomNavigationBarItem(
+              icon: Icon(Icons.receipt_long_outlined),
+              activeIcon: Icon(Icons.receipt_long),
+              label: 'Orders',
+            ),
+            BottomNavigationBarItem(
+              icon: Icon(Icons.inventory_2_outlined),
+              activeIcon: Icon(Icons.inventory_2),
+              label: 'Inventory',
+            ),
+            BottomNavigationBarItem(
+              icon: Icon(Icons.bar_chart_outlined),
+              activeIcon: Icon(Icons.bar_chart),
+              label: 'Reports',
+            ),
+            BottomNavigationBarItem(
+              icon: Icon(Icons.person_outline),
+              activeIcon: Icon(Icons.person),
+              label: 'Profile',
             ),
           ],
         ),
       ),
+    );
+  }
+}
 
-      // Bottom Navigation Bar
-      bottomNavigationBar: BottomNavigationBar(
-        currentIndex: _activeTabIndex,
-        onTap: (index) => setState(() => _activeTabIndex = index),
-        selectedItemColor: AppTheme.seaGreen,
-        unselectedItemColor: const Color(0xFF757575),
-        showUnselectedLabels: true,
-        type: BottomNavigationBarType.fixed,
-        items: const [
-          BottomNavigationBarItem(
-            icon: Icon(Icons.home_outlined),
-            activeIcon: Icon(Icons.home),
-            label: 'Home',
+class _FeedCategoryPage extends StatelessWidget {
+  const _FeedCategoryPage({
+    required this.category,
+    required this.batches,
+    required this.onRecorded,
+  });
+
+  final _AnimalCategory category;
+  final ProductionBatchProvider batches;
+  final Future<void> Function() onRecorded;
+
+  Future<void> _enterProduction(BuildContext context, FeedProduct feed) =>
+      showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        isDismissible: false,
+        enableDrag: false,
+        builder: (sheetContext) => FractionallySizedBox(
+          heightFactor: .88,
+          child: Padding(
+            padding: EdgeInsets.only(
+              bottom: MediaQuery.viewInsetsOf(sheetContext).bottom,
+            ),
+            child: SafeArea(
+              top: false,
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+                child: ProductionEntryForm(
+                  feed: feed,
+                  category: category.label,
+                  batches: batches,
+                  onRecorded: onRecorded,
+                  onClose: () => Navigator.of(sheetContext).pop(),
+                ),
+              ),
+            ),
           ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.edit_note_outlined),
-            activeIcon: Icon(Icons.edit_note),
-            label: 'Entry',
-          ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.receipt_long_outlined),
-            activeIcon: Icon(Icons.receipt_long),
-            label: 'Orders',
-          ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.inventory_2_outlined),
-            activeIcon: Icon(Icons.inventory_2),
-            label: 'Inventory',
-          ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.bar_chart_outlined),
-            activeIcon: Icon(Icons.bar_chart),
-            label: 'Reports',
-          ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.person_outline),
-            activeIcon: Icon(Icons.person),
-            label: 'Profile',
-          ),
-        ],
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final provider = context.watch<FeedProvider>();
+    final feeds = provider.feeds.where(category.includes).toList();
+    return Scaffold(
+      backgroundColor: AppTheme.platinum,
+      appBar: AppBar(
+        backgroundColor: AppTheme.platinum,
+        foregroundColor: AppTheme.blackForest,
+        title: Text(
+          '${category.label} Feeds',
+          style: const TextStyle(fontSize: 20),
+        ),
+      ),
+      body: SafeArea(
+        top: false,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+          children: [
+            if (provider.status == LoadStatus.initial ||
+                provider.status == LoadStatus.loading)
+              const LinearProgressIndicator()
+            else if (provider.status == LoadStatus.error)
+              FeedTrackEmptyState(
+                provider.error ?? 'Unable to load feed products.',
+                retry: provider.loadFeeds,
+              )
+            else if (feeds.isEmpty)
+              const FeedTrackEmptyState('No feed products in this category.')
+            else
+              for (final feed in feeds)
+                _FeedNavigationRow(
+                  title: feed.name,
+                  asset: category.feed,
+                  subtitle: feed.density,
+                  onTap: () => _enterProduction(context, feed),
+                ),
+          ],
+        ),
       ),
     );
   }
+}
+
+class _FeedNavigationRow extends StatelessWidget {
+  const _FeedNavigationRow({
+    required this.title,
+    required this.asset,
+    required this.onTap,
+    this.subtitle,
+  });
+
+  final String title;
+  final String asset;
+  final String? subtitle;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => FeedTrackRecordCard(
+    title: title,
+    subtitle: subtitle,
+    leading: Image.asset(
+      asset,
+      width: 36,
+      height: 36,
+      fit: BoxFit.contain,
+      excludeFromSemantics: true,
+    ),
+    onTap: onTap,
+  );
 }

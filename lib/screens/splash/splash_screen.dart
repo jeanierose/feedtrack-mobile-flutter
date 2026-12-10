@@ -16,6 +16,7 @@ class _SplashScreenState extends State<SplashScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       context.read<AuthProvider>().restoreSession();
     });
   }
@@ -31,7 +32,7 @@ class _SplashScreenState extends State<SplashScreen> {
 
           children: [
             Image.asset(
-              'assets/feedtrack-logo-main.png',
+              'assets/images/mbrlc.png',
               width: 180,
               errorBuilder: (context, error, stackTrace) {
                 return const Icon(

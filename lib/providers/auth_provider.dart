@@ -33,6 +33,9 @@ class AuthProvider extends ChangeNotifier {
   bool _isSubmitting = false;
   bool _isCheckingConnection = false;
   String? _error;
+  String? _notice;
+  Future<void>? _logoutFlight;
+  bool _updatingProfile = false;
   String? _connectionMessage;
   bool? _isConnectionHealthy;
 
@@ -41,6 +44,7 @@ class AuthProvider extends ChangeNotifier {
   bool get isSubmitting => _isSubmitting;
   bool get isCheckingConnection => _isCheckingConnection;
   String? get error => _error;
+  String? get notice => _notice;
   String? get connectionMessage => _connectionMessage;
   bool? get isConnectionHealthy => _isConnectionHealthy;
   bool get isAuthenticated => _user != null;
@@ -62,12 +66,13 @@ class AuthProvider extends ChangeNotifier {
   }
 
   Future<void> login(String email, String password) async {
-    if (_isSubmitting) {
+    if (_isSubmitting || _logoutFlight != null) {
       return;
     }
 
     _isSubmitting = true;
     _error = null;
+    _notice = null;
     notifyListeners();
 
     try {
@@ -80,6 +85,35 @@ class AuthProvider extends ChangeNotifier {
     } finally {
       _isSubmitting = false;
       notifyListeners();
+    }
+  }
+
+  Future<void> updateCustomerProfile(Map<String, String> fields) async {
+    final owner = _user;
+    if (owner?.role != User.roleCustomer ||
+        owner?.isApproved != true ||
+        _logoutFlight != null ||
+        _updatingProfile) {
+      throw const ApiException(
+        'The customer profile cannot be updated right now.',
+      );
+    }
+    _updatingProfile = true;
+    try {
+      final saved = await _repository.updateCustomerProfile(fields);
+      if (!identical(_user, owner) ||
+          _logoutFlight != null ||
+          saved.id != owner?.id ||
+          saved.role != User.roleCustomer ||
+          !saved.isApproved) {
+        throw const ApiException(
+          'The current customer session could not be confirmed.',
+        );
+      }
+      _user = saved;
+      notifyListeners();
+    } finally {
+      _updatingProfile = false;
     }
   }
 
@@ -115,8 +149,12 @@ class AuthProvider extends ChangeNotifier {
     required String password,
     required String passwordConfirmation,
   }) async {
+    if (_isSubmitting || _logoutFlight != null) {
+      throw const ApiException('An account request is already in progress.');
+    }
     _isSubmitting = true;
     _error = null;
+    _notice = null;
     notifyListeners();
 
     try {
@@ -138,11 +176,22 @@ class AuthProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> logout() async {
-    await _repository.logout();
-    _user = null;
-    _error = null;
-    notifyListeners();
+  Future<void> logout() =>
+      _logoutFlight ??= Future<void>.microtask(_logout)
+          .whenComplete(() => _logoutFlight = null);
+
+  Future<void> _logout() async {
+    try {
+      await _repository.logout();
+      _notice = 'Signed out successfully.';
+      _error = null;
+    } catch (_) {
+      _notice = null;
+      _error = 'The saved session could not be cleared. Sign in and try signing out again.';
+    } finally {
+      _user = null;
+      notifyListeners();
+    }
   }
 
   void clearError() {
@@ -164,13 +213,14 @@ class AuthProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  void handleUnauthorized() {
+  void handleUnauthorized([String? message]) {
     if (_user == null) {
       return;
     }
 
     _user = null;
-    _error = 'Your session has expired. Please sign in again.';
+    _notice = null;
+    _error = message ?? 'Your session has expired. Please sign in again.';
     notifyListeners();
   }
 
@@ -179,6 +229,6 @@ class AuthProvider extends ChangeNotifier {
       return error.message;
     }
 
-    return error.toString().replaceFirst('Exception: ', '');
+    return 'FeedTrack could not complete the account request. Please try again.';
   }
 }

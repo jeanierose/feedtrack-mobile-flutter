@@ -1,15 +1,32 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../../api/api_exception.dart';
+import '../../app/dashboard_page_chrome.dart';
+import '../../app/dashboard_refresh.dart';
 import '../../app/feed_assets.dart';
+import '../../app/feed_product_card.dart';
+import '../../app/feedtrack_ui.dart';
 import '../../app/theme.dart';
+import '../../models/cashier_amounts.dart';
+import '../../models/customer_service_request.dart';
 import '../../models/feed_product.dart';
 import '../../models/load_status.dart';
 import '../../models/order_summary.dart';
+import '../../models/sale_catalog_material.dart';
+import '../../models/submission_token.dart';
 import '../../models/transaction_requests.dart';
+import '../../offline/offline_gateway.dart';
+import '../../offline/offline_reads.dart';
+import '../../offline/offline_sync.dart';
+import '../../offline/offline_widgets.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/feed_provider.dart';
 import '../../providers/order_provider.dart';
+import '../../providers/service_request_provider.dart';
+import '../orders/customer_order_actions.dart';
+import '../orders/order_details.dart';
+import 'customer_profile_editor.dart';
 
 class CustomerDashboardUI extends StatefulWidget {
   const CustomerDashboardUI({super.key});
@@ -25,92 +42,144 @@ class _CustomerDashboardUIState extends State<CustomerDashboardUI> {
 
   // Local State Data
   Map<String, dynamic>? _selectedProduct;
-  int _selectedQuantity = 1;
+  int _selectedQuantity = 100;
 
   final List<Map<String, dynamic>> _cartItems = [];
-  final List<Map<String, dynamic>> _orders = [];
-  final List<Map<String, dynamic>> _orderHistory = [];
+  bool _checkingOut = false;
+  CreateOrderRequest? _orderRequest;
+  bool _orderUnconfirmed = false;
+  String? _serviceToken;
+  String? _quantityError;
+  bool _confirmingService = false;
+  CustomerServiceType _serviceType = CustomerServiceType.customFeedFormulation;
+  String _serviceUnit = 'kg';
 
-  Widget _buildFeedProductsContent({int? limit}) {
-    final provider = context.watch<FeedProvider>();
-
+  Widget? _catalogState(FeedProvider provider) {
     if (provider.status == LoadStatus.initial ||
         provider.status == LoadStatus.loading) {
       return const Padding(
         padding: EdgeInsets.all(30),
-        child: Center(
-          child: CircularProgressIndicator(
-            color: Color(0xFF1E5631),
-          ),
-        ),
+        child: Center(child: CircularProgressIndicator()),
       );
     }
 
     if (provider.status == LoadStatus.error) {
       return _buildFeedMessage(
-        provider.error ?? 'Unable to load feed products.',
+        provider.error ?? 'Unable to load the product catalog.',
       );
     }
-
-    final products = _productsForDisplay();
-
-    if (products.isEmpty) {
-      return _buildFeedMessage(
-        'No available feed products at the moment.',
-      );
-    }
-
-    final displayedProducts =
-        limit == null ? products : products.take(limit).toList();
-
-    return _buildProductGrid(displayedProducts);
+    return null;
   }
 
-  Widget _buildFeedMessage(String message) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(24),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: Column(
-        children: [
-          const Icon(
-            Icons.inventory_2_outlined,
-            color: Colors.grey,
-            size: 40,
-          ),
-          const SizedBox(height: 12),
-          Text(
-            message,
-            textAlign: TextAlign.center,
-            style: const TextStyle(color: Colors.grey),
-          ),
-          const SizedBox(height: 12),
-          OutlinedButton.icon(
-            onPressed: () {
-              context.read<FeedProvider>().loadFeeds();
-            },
-            icon: const Icon(Icons.refresh),
-            label: const Text('Retry'),
-          ),
-        ],
-      ),
+  Widget _buildFeedProductsContent({required int limit}) {
+    final provider = context.watch<FeedProvider>();
+    final state = _catalogState(provider);
+    if (state != null) return state;
+    final products = {for (final feed in provider.feeds) feed.id: feed}.values
+        .where((feed) => feed.isAvailable)
+        .take(limit)
+        .map(_productFromFeed)
+        .toList();
+    if (products.isEmpty) {
+      return _buildFeedMessage('No available feed products at the moment.');
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final columns = FeedProductCard.columns(
+          constraints.maxWidth,
+          MediaQuery.textScalerOf(context),
+        );
+        return Column(
+          children: [
+            for (var start = 0; start < products.length; start += columns)
+              _productRow(products, start, columns),
+          ],
+        );
+      },
     );
   }
 
-  List<Map<String, dynamic>> _productsForDisplay() {
-    final feedProvider = context.watch<FeedProvider>();
-
-    return feedProvider.feeds
-        .where((feed) => feed.isAvailable)
-        .map(_productFromFeed)
-        .toList(growable: false);
+  Widget _buildProductCatalog() {
+    final provider = context.watch<FeedProvider>();
+    final state = _catalogState(provider);
+    final products = {for (final feed in provider.feeds) feed.id: feed}.values
+        .map(_productFromFeed);
+    final groups = <String, List<Map<String, dynamic>>>{};
+    for (final product in products) {
+      final category = product['category'].toString().toLowerCase();
+      final group = switch (category) {
+        _ when category.contains(RegExp(r'swine|pig|hog')) => 'Pig',
+        _ when category.contains(RegExp(r'poultry|chick|broiler|layer')) =>
+          'Chicken',
+        _ when category.contains(RegExp(r'cow|goat|cattle|ruminant')) =>
+          'Cow and Goat',
+        _ => 'Other Feed',
+      };
+      groups.putIfAbsent(group, () => []).add(product);
+    }
+    if (provider.rawMaterials.isNotEmpty) {
+      groups['Raw Materials'] = provider.rawMaterials
+          .map(_productFromMaterial)
+          .toList();
+    }
+    return CustomScrollView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.all(AppTheme.pageInset),
+          sliver: SliverLayoutBuilder(
+            builder: (context, constraints) {
+              final columns = FeedProductCard.columns(
+                constraints.crossAxisExtent,
+                MediaQuery.textScalerOf(context),
+              );
+              if (state != null || groups.isEmpty) {
+                return SliverToBoxAdapter(
+                  child:
+                      state ?? _buildFeedMessage('No products in the catalog.'),
+                );
+              }
+              return SliverMainAxisGroup(
+                slivers: [
+                  for (final group in [
+                    'Pig',
+                    'Chicken',
+                    'Cow and Goat',
+                    'Other Feed',
+                    'Raw Materials',
+                  ])
+                    if (groups[group] case final entries?) ...[
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.only(
+                            bottom: AppTheme.cardGap,
+                          ),
+                          child: DashboardSectionTitle(group),
+                        ),
+                      ),
+                      SliverList.builder(
+                        itemCount: (entries.length + columns - 1) ~/ columns,
+                        itemBuilder: (_, index) =>
+                            _productRow(entries, index * columns, columns),
+                      ),
+                    ],
+                ],
+              );
+            },
+          ),
+        ),
+      ],
+    );
   }
 
+  Widget _buildFeedMessage(String message) => FeedTrackEmptyState(
+    message,
+    retry: context.read<FeedProvider>().status == LoadStatus.error
+        ? context.read<FeedProvider>().loadFeeds
+        : null,
+  );
+
   // Controllers for Request Form
-  final TextEditingController _feedTypeController = TextEditingController();
   final TextEditingController _quantityController = TextEditingController();
   final TextEditingController _detailsController = TextEditingController();
 
@@ -130,206 +199,618 @@ class _CustomerDashboardUIState extends State<CustomerDashboardUI> {
       if (orderProvider.status == LoadStatus.initial) {
         orderProvider.loadOrders();
       }
+      final requests = context.read<ServiceRequestProvider?>();
+      if (requests?.historyStatus == LoadStatus.initial) {
+        requests?.loadHistory();
+      }
     });
   }
 
   @override
   void dispose() {
-    _feedTypeController.dispose();
     _quantityController.dispose();
     _detailsController.dispose();
     super.dispose();
   }
 
   // Helper Computations
-  int get _cartCount =>
-      _cartItems.fold(0, (sum, item) => sum + (item['quantity'] as int));
+  int get _cartCount => _cartItems.length;
 
-  double get _cartTotal => _cartItems.fold(
-        0.0,
-        (sum, item) =>
-            sum + ((item['price'] as double) * (item['quantity'] as int)),
-      );
+  int _lineTotal(Map<String, dynamic> item) =>
+      CashierAmounts.lineTotal(
+        CashierAmounts.parse(item['price'])!,
+        item['quantity'] as int,
+      ) +
+      (item['labor'] as int? ?? 0);
+
+  int get _cartTotal =>
+      _cartItems.fold(0, (sum, item) => sum + _lineTotal(item));
+
+  bool get _cartRequiresOnline =>
+      _cartItems.any((item) => item['rawMaterialId'] != null);
 
   String _formatCurrency(double? value) =>
       value == null ? 'Ask for price' : 'PHP ${value.toStringAsFixed(2)}';
 
-  List<Map<String, dynamic>> _ordersForDisplay() {
-    final orderProvider = context.watch<OrderProvider>();
-
-    if (orderProvider.status == LoadStatus.success) {
-      return orderProvider.orders.map(_orderMap).toList(growable: false);
-    }
-
-    return _orders;
-  }
-
-  Map<String, dynamic> _orderMap(OrderSummary order) {
-    return {
-      'id': order.orderNumber.isEmpty ? '#${order.id}' : order.orderNumber,
-      'createdAt': order.orderDate ?? '',
-      'itemCount': order.items.length,
-      'kind': 'feed_order',
-      'status': order.orderStatus.isEmpty ? 'pending' : order.orderStatus,
-      'total': order.totalAmount,
-    };
-  }
-
+  List<OrderSummary> _ordersForDisplay() =>
+      context.watch<OrderProvider>().orders;
   Map<String, dynamic> _productFromFeed(FeedProduct feed) {
     return {
-      'id': feed.id.toString(),
+      'key': 'feed:${feed.id}',
+      'feedId': feed.id,
       'name': feed.name,
       'category': feed.category ?? 'Other',
       'price': feed.price,
-      'unit': feed.unit ?? 'sack',
+      'alternatePrice': switch (feed.saleUnit) {
+        'kg' => feed.pricePerSack,
+        'sack' => feed.pricePerKg,
+        _ => null,
+      },
+      'alternateUnit': feed.saleUnit == 'kg' ? '50 kg sack' : 'kg',
+      'saleUnit': feed.saleUnit,
+      'unit': feed.unit,
+      'stock': feed.stockQuantity,
+      'density': feed.density,
       'description': feed.description ?? feed.density ?? '',
     };
   }
 
-  Color _getStatusColor(String status) {
-    switch (status) {
-      case 'completed':
-        return AppTheme.seaGreen;
-      case 'processing':
-        return AppTheme.darkTeal;
-      case 'pending':
-        return AppTheme.yellowGreen;
-      case 'cancelled':
-        return Colors.red;
-      default:
-        return Colors.grey;
-    }
+  Map<String, dynamic> _productFromMaterial(SaleCatalogMaterial material) => {
+    'key': 'raw:${material.id}:${material.sellingOptionId ?? ''}',
+    'rawMaterialId': material.id,
+    'sellingOptionId': material.sellingOptionId,
+    'name': material.name,
+    'rawMaterialName': material.rawMaterialName,
+    'category': material.typeLabel,
+    'optionName': material.optionName,
+    'price': material.price / 100,
+    'labor': material.labor,
+    'processingCharge': material.processingCharge,
+    'saleUnit': 'kg',
+    'unit': 'kg',
+    'stock': material.stock / 100,
+  };
+
+  Iterable<Map<String, dynamic>> _catalogProducts(FeedProvider provider) sync* {
+    yield* provider.feeds.map(_productFromFeed);
+    yield* provider.rawMaterials.map(_productFromMaterial);
+  }
+
+  Widget _productImage(Map<String, dynamic> product) =>
+      product['rawMaterialId'] != null
+      ? const Icon(Icons.grass_outlined, size: 36, color: AppTheme.darkTeal)
+      : Image.asset(
+          FeedAssets.sackForCategory(product['category']),
+          fit: BoxFit.contain,
+          excludeFromSemantics: true,
+        );
+
+  List<String> _productMetadata(Map<String, dynamic> product) => [
+    product['category'] as String,
+    if (product['rawMaterialName'] case final String material
+        when material != product['name'])
+      material,
+    if (product['optionName'] case final String option
+        when option != product['name'] && option != product['rawMaterialName'])
+      option,
+    if (product['density'] case final String density) density,
+  ];
+
+  List<String> _rawMaterialCharges(Map<String, dynamic> product) => [
+    if (product['processingCharge'] case final int charge when charge > 0)
+      'Processing Included: ${CashierAmounts.money(charge)} per kg',
+    if (product['labor'] case final int labor when labor > 0)
+      'Labor Charge: ${CashierAmounts.money(labor)}',
+  ];
+
+  String _stockStatus(Map<String, dynamic> product) {
+    final stock = product['stock'] as double?;
+    if (stock == null) return 'Unavailable';
+    return stock > 0 ? 'In Stock' : 'No Stock';
+  }
+
+  String _stockLabel(Map<String, dynamic> product) {
+    final stock = product['stock'] as double?;
+    if (stock == null) return 'Stock quantity unavailable';
+    final quantity = stock == stock.truncateToDouble()
+        ? stock.toStringAsFixed(0)
+        : stock.toString();
+    final unit = product['saleUnit'] == 'sack'
+        ? (stock == 1 ? 'sack' : 'sacks')
+        : product['unit'];
+    return [
+      quantity,
+      if (unit is String && unit.isNotEmpty) unit,
+      'in stock',
+    ].join(' ');
+  }
+
+  String _productPrice(Map<String, dynamic> product) {
+    final price = product['price'] as double?;
+    if (price == null) return 'Price unavailable';
+    final unit = product['saleUnit'] == 'sack'
+        ? '50 kg sack'
+        : product['unit'] as String?;
+    return unit == null
+        ? feedTrackMoney(price)
+        : '${feedTrackMoney(price)} per $unit';
+  }
+
+  bool _canAdd(Map<String, dynamic> product, int quantity) {
+    final stock = CashierAmounts.parse(product['stock']);
+    final inCart = _cartItems
+        .where((item) => item['key'] == product['key'])
+        .fold<int>(0, (sum, item) => sum + (item['quantity'] as int));
+    return quantity > 0 &&
+        stock != null &&
+        (CashierAmounts.parse(product['price']) ?? 0) > 0 &&
+        (product['unit'] as String?)?.trim().isNotEmpty == true &&
+        !_cartItems.any(
+          (item) =>
+              item['key'] == product['key'] && item['unit'] != product['unit'],
+        ) &&
+        quantity + inCart <= stock;
   }
 
   // Actions
   void _openProduct(Map<String, dynamic> product) {
     setState(() {
       _selectedProduct = product;
-      _selectedQuantity = 1;
+      final stock = CashierAmounts.parse(product['stock']);
+      _selectedQuantity = stock != null && stock > 0 && stock < 100
+          ? stock
+          : 100;
       _activeView = 'details';
     });
   }
 
   void _addToCart() {
-    if (_selectedProduct == null) return;
+    final selected = _currentProduct(context.read<FeedProvider>());
+    if (selected == null ||
+        _checkingOut ||
+        _orderUnconfirmed ||
+        !_canAdd(selected, _selectedQuantity)) {
+      return;
+    }
 
     setState(() {
+      _orderRequest = null;
       final index = _cartItems.indexWhere(
-        (item) => item['id'] == _selectedProduct!['id'],
+        (item) => item['key'] == selected['key'],
       );
 
       if (index >= 0) {
-        _cartItems[index]['quantity'] += _selectedQuantity;
+        _cartItems[index] = {
+          ...selected,
+          'quantity':
+              (_cartItems[index]['quantity'] as int) + _selectedQuantity,
+        };
       } else {
-        _cartItems.add({..._selectedProduct!, 'quantity': _selectedQuantity});
+        _cartItems.add({...selected, 'quantity': _selectedQuantity});
       }
 
       _activeView = 'cart';
     });
   }
 
+  Map<String, dynamic>? _currentProduct(FeedProvider provider) {
+    final key = _selectedProduct?['key'];
+    return _catalogProducts(provider)
+        .where((product) => product['key'] == key)
+        .firstOrNull;
+  }
+
+  Future<void> _reviewQuantity(Map<String, dynamic> product) async {
+    final form = GlobalKey<FormState>();
+    var quantity = _selectedQuantity;
+    final result = await showDialog<int>(
+      context: context,
+      builder: (dialogContext) => FeedTrackDetailDialog(
+        title: const Text('Order Quantity'),
+        content: Form(
+          key: form,
+          child: TextFormField(
+            initialValue: CashierAmounts.quantity(quantity),
+            decoration: InputDecoration(
+              labelText: 'Quantity',
+              suffixText: product['unit'] as String?,
+            ),
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            onChanged: (value) => quantity = CashierAmounts.parse(value) ?? 0,
+            validator: (_) => quantity <= 0
+                ? 'Enter a positive quantity with up to two decimal places.'
+                : !_canAdd(product, quantity)
+                ? 'Check the selling price and available stock, including your cart.'
+                : null,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (form.currentState?.validate() == true) {
+                Navigator.pop(dialogContext, quantity);
+              }
+            },
+            child: const Text('Apply quantity'),
+          ),
+        ],
+      ),
+    );
+    if (mounted && result != null) setState(() => _selectedQuantity = result);
+  }
+
+  bool _refreshCart(FeedProvider catalog) {
+    final products = {
+      for (final product in _catalogProducts(catalog)) product['key']: product,
+    };
+    final refreshed = <Map<String, dynamic>>[];
+    for (final item in _cartItems) {
+      final product = products[item['key']];
+      if (product == null ||
+          (CashierAmounts.parse(product['price']) ?? 0) <= 0) {
+        _showError('${item['name']} is no longer available at a listed price.');
+        return false;
+      }
+      if (product['unit'] != item['unit']) {
+        _showError(
+          'The selling unit for ${product['name']} changed. Remove it and select it again.',
+        );
+        return false;
+      }
+      if ((CashierAmounts.parse(product['stock']) ?? 0) <
+          (item['quantity'] as int)) {
+        _showError(
+          'The quantity for ${product['name']} exceeds the available stock.',
+        );
+        return false;
+      }
+      refreshed.add({...product, 'quantity': item['quantity']});
+    }
+    setState(() {
+      _cartItems
+        ..clear()
+        ..addAll(refreshed);
+    });
+    return true;
+  }
+
   Future<void> _checkout() async {
-    if (_cartItems.isEmpty) return;
+    if (_cartItems.isEmpty || _checkingOut) return;
 
-    final orderItems = _cartItems
-        .map(
-          (item) => OrderLineItemRequest(
-            feedId: int.parse(item['id'].toString()),
-            quantity: (item['quantity'] as num).toDouble(),
-            unitPrice: ((item['price'] as num?)?.toDouble()) ?? 0,
-          ),
-        )
-        .toList(growable: false);
-
-    try {
-      final orderProvider = context.read<OrderProvider>();
-
-      await orderProvider.createOrder(
-        CreateOrderRequest(
-          orderDate: DateTime.now(),
-          items: orderItems,
+    final items = [
+      for (final item in _cartItems)
+        OrderLineItemRequest(
+          feedId: item['feedId'] as int?,
+          rawMaterialId: item['rawMaterialId'] as int?,
+          sellingOptionId: item['sellingOptionId'] as int?,
+          quantity: (item['quantity'] as int) / 100,
         ),
-      );
-
-      await orderProvider.loadOrders();
-    } catch (_) {
-      if (!mounted) return;
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            context.read<OrderProvider>().actionError ??
-                'Unable to submit order.',
-          ),
-        ),
-      );
-
+    ];
+    if (items.any(
+      (item) => (item.feedId ?? item.rawMaterialId!) <= 0 || item.quantity <= 0,
+    )) {
+      _showError('Select a product and enter a positive quantity.');
       return;
     }
 
-    if (!mounted) return;
-
-    setState(() {
-      _orders.insert(0, {
-        'id': 'ORD-${2055 + _orders.length}',
-        'createdAt': 'Just now',
-        'itemCount': _cartCount,
-        'kind': 'feed_order',
-        'status': 'pending',
-        'total': _cartTotal,
+    setState(() => _checkingOut = true);
+    final provider = context.read<OrderProvider>();
+    final catalog = context.read<FeedProvider>();
+    final sync = context.read<OfflineSync?>();
+    try {
+      final offline = sync?.isOffline == true;
+      final onlineOnly = _cartRequiresOnline;
+      if (offline && onlineOnly) return;
+      if (!offline && !_orderUnconfirmed) {
+        if (onlineOnly) {
+          await OfflineReads.live(catalog.reloadFeedsAfterAction);
+        } else {
+          await catalog.loadFeeds();
+        }
+        if (!mounted) return;
+        if (catalog.status == LoadStatus.error) {
+          _showError(
+            catalog.error ?? 'Unable to verify current prices and stock.',
+          );
+          return;
+        }
+        if (!_refreshCart(catalog)) return;
+      }
+      if (_cartTotal > CashierAmounts.max) {
+        _showError('The estimated total exceeds the supported order amount.');
+        return;
+      }
+      final confirmed = await feedTrackConfirm(
+        context,
+        title: _orderUnconfirmed ? 'Check the Original Order' : 'Review Order',
+        message: [
+          for (final item in _cartItems)
+            '${item['name']}: ${CashierAmounts.quantity(item['quantity'] as int)} ${item['unit']} - ${CashierAmounts.money(_lineTotal(item))}',
+          'Estimated total: ${CashierAmounts.money(_cartTotal)}',
+          _orderUnconfirmed
+              ? 'Check the same submission without creating a second order.'
+              : offline
+              ? 'This draft is not confirmed until Laravel accepts it.'
+              : 'FeedTrack verifies the final price and stock. This does not make a payment.',
+        ].join('\n\n'),
+        action: _orderUnconfirmed ? 'Check order' : 'Confirm order',
+      );
+      if (!mounted || !confirmed) return;
+      final request = _orderRequest ??= CreateOrderRequest(
+        orderDate: DateTime.now(),
+        items: items,
+        submissionToken: newSubmissionToken(),
+      );
+      final local = onlineOnly
+          ? null
+          : await sync?.submit(OfflineKind.customerOrder, {
+              ...request.toJson(),
+              'offline_expectations': catalogExpectations(
+                _cartItems.map(
+                  (item) => (
+                    id: item['feedId'] as int,
+                    price: item['price'] as double?,
+                    stock: item['stock'] as double?,
+                    unit: item['unit'] as String?,
+                  ),
+                ),
+              ),
+            });
+      final saved = sync == null || onlineOnly
+          ? await provider.submitOrder(request)
+          : null;
+      if (!mounted) return;
+      if (local?.errorCode == 'validation') {
+        _showError(local?.error ?? 'Check the order details and try again.');
+        return;
+      }
+      setState(() {
+        _orderRequest = null;
+        _orderUnconfirmed = false;
+        _cartItems.clear();
+        _activeView = 'orders';
+        _currentTabIndex = 3;
       });
-
-      _cartItems.clear();
-      _activeView = 'orders';
-      _currentTabIndex = 3;
-    });
+      if (local != null && local.status != OfflineStatus.synced) {
+        await showLocalOperation(context, local);
+        return;
+      }
+      final refresh = provider.reloadOrdersAfterAction();
+      final label =
+          saved?.orderNumber ??
+          local?.serverLabel ??
+          'Order #${local?.serverId}';
+      final total = saved?.totalAmount ?? local?.serverTotal;
+      final status = saved?.orderStatus ?? local?.serverStatus;
+      await _showConfirmation(
+        'Order placed',
+        [
+          label,
+          if (total != null) _formatCurrency(total),
+          if (status != null) 'Status: $status',
+        ].join('\n'),
+      );
+      await refresh;
+    } catch (error) {
+      if (mounted) {
+        final status = error is ApiException ? error.statusCode : null;
+        final uncertain =
+            _orderRequest != null &&
+            (status == null || status == 408 || status >= 500);
+        setState(() => _orderUnconfirmed = uncertain);
+        _showError(
+          uncertain
+              ? 'The order could not be confirmed. Check the same submission before placing another.'
+              : provider.actionError ??
+                    (error is ApiException
+                        ? error.message
+                        : 'Unable to place the order.'),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _checkingOut = false);
+    }
   }
 
-  void _submitServiceRequest() {
-    if (_feedTypeController.text.trim().isEmpty) return;
+  Future<void> _submitServiceRequest() async {
+    final provider = context.read<ServiceRequestProvider>();
+    if (provider.submitting || _confirmingService) return;
+    final input = _quantityController.text.trim();
+    final quantity = double.tryParse(input);
+    final error = quantity == null || quantity <= 0
+        ? 'Input required'
+        : !RegExp(r'^\d+(\.\d{1,2})?$').hasMatch(input) ||
+              quantity < 0.01 ||
+              quantity > 9999999999.99
+        ? 'Enter a quantity with up to two decimal places in the supported range.'
+        : null;
+    setState(() => _quantityError = error);
+    if (error != null) return;
 
-    setState(() {
-      _orders.insert(0, {
-        'id': 'REQ-${4001 + _orders.length}',
-        'createdAt': 'Just now',
-        'itemCount': int.tryParse(_quantityController.text) ?? 1,
-        'kind': 'service_request',
-        'status': 'pending',
-        'summary': _detailsController.text.trim().isNotEmpty
-            ? _detailsController.text.trim()
-            : _feedTypeController.text.trim(),
-        'total': 0.0,
-      });
+    final type = _serviceType;
+    final unit = _serviceUnit;
+    final instructions = _detailsController.text.trim();
+    final sync = context.read<OfflineSync?>();
+    final offline = sync?.isOffline == true;
+    setState(() => _confirmingService = true);
+    final confirmed = await feedTrackConfirm(
+      context,
+      title: 'Confirm Service Request',
+      message: offline
+          ? 'Save ${type.label} for $input $unit and submit it when FeedTrack reconnects?'
+          : 'Submit ${type.label} for $input $unit for Feed Mill review?',
+      action: offline ? 'Save draft' : 'Confirm request',
+    );
+    if (!mounted) return;
+    if (!confirmed || provider.submitting) {
+      setState(() => _confirmingService = false);
+      return;
+    }
 
-      _feedTypeController.clear();
+    try {
+      final payload = <String, Object?>{
+        'service_type': type.value,
+        'quantity': input,
+        'unit': unit,
+        'instructions': instructions,
+        'submission_token': _serviceToken ??= newSubmissionToken(),
+      };
+      final local = await sync?.submit(OfflineKind.serviceRequest, payload);
+      final saved = sync == null ? await provider.submit(payload) : null;
+      if (!mounted) return;
+      if (local?.errorCode == 'validation') {
+        await feedTrackResult(
+          context,
+          title: 'Service Request Failed',
+          message: local?.error ?? 'Check the request details and try again.',
+          success: false,
+        );
+        return;
+      }
+      _serviceToken = null;
       _quantityController.clear();
       _detailsController.clear();
-
-      _activeView = 'orders';
-      _currentTabIndex = 3;
-    });
+      if (local != null && local.status != OfflineStatus.synced) {
+        await showLocalOperation(context, local);
+        return;
+      }
+      final label =
+          saved?.requestNumber ??
+          local?.serverLabel ??
+          'Request #${local?.serverId}';
+      final status = saved?.status ?? local?.serverStatus;
+      await _showConfirmation(
+        'Service request submitted',
+        [label, if (status != null) 'Status: $status'].join('\n'),
+      );
+    } catch (error) {
+      if (mounted) {
+        await feedTrackResult(
+          context,
+          title: 'Service Request Failed',
+          message: error.toString(),
+          success: false,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _confirmingService = false);
+    }
   }
+
+  void _refreshSyncedRequests() {
+    context.read<OrderProvider>().reloadOrdersAfterAction();
+    context.read<ServiceRequestProvider?>()?.reloadHistoryAfterAction();
+    context.read<FeedProvider>().reloadFeedsAfterAction();
+  }
+
+  void _showError(String message) =>
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+
+  Future<void> _showConfirmation(String title, String details) =>
+      feedTrackResult(context, title: title, message: details);
 
   // --- UI Views ---
 
   Widget _buildHomeView() {
+    final user = context.watch<AuthProvider>().user;
+    final orders = context.watch<OrderProvider>();
+    final requests = context.watch<ServiceRequestProvider?>();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _buildHeaderSection(
-          'Available Feed Products',
-          'Feed products loaded directly from system inventory.',
-        ),
-        const SizedBox(height: 12),
+        if (user != null) ...[
+          FeedTrackSurface(
+            color: AppTheme.platinum,
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Welcome, ${user.name}',
+                        style: Theme.of(context).textTheme.headlineSmall
+                            ?.copyWith(
+                              color: AppTheme.darkTeal,
+                              fontWeight: FontWeight.w700,
+                            ),
+                      ),
+                      if (user.email.isNotEmpty) Text(user.email),
+                      const SizedBox(height: 6),
+                      FeedTrackStatusBadge(user.status),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Open profile',
+                  icon: const Icon(Icons.person_outline),
+                  onPressed: () => setState(() {
+                    _currentTabIndex = 4;
+                    _activeView = 'profile';
+                  }),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: AppTheme.sectionGap),
+        ],
+        const DashboardSectionTitle('Available Feed Products'),
+        const SizedBox(height: 8),
 
         _buildFeedProductsContent(limit: 4),
 
+        const SizedBox(height: AppTheme.cardGap),
+        const DashboardSectionTitle('Recent Orders'),
+        if (orders.status == LoadStatus.success ||
+            orders.status == LoadStatus.empty)
+          FeedTrackKpiGrid(
+            values: [
+              for (final (label, status) in [
+                ('Pending Orders', 'pending'),
+                ('Approved Orders', 'approved'),
+                ('Completed Orders', 'completed'),
+              ])
+                (
+                  label,
+                  orders.orders
+                      .where((order) => order.orderStatus == status)
+                      .length
+                      .toString(),
+                ),
+            ],
+          ),
+        _buildOrdersView(orders.orders.take(3).toList(), 'No orders yet.'),
+        if (requests != null) ...[
+          const DashboardSectionTitle('Recent Service Requests'),
+          if (requests.historyStatus == LoadStatus.initial ||
+              requests.historyStatus == LoadStatus.loading)
+            const LinearProgressIndicator()
+          else if (requests.historyStatus == LoadStatus.error)
+            FeedTrackEmptyState(
+              requests.historyError ?? 'Unable to load requests.',
+              retry: requests.loadHistory,
+            )
+          else if (requests.requests.isEmpty)
+            const FeedTrackEmptyState('No service requests yet.')
+          else
+            for (final request in requests.requests.take(3))
+              FeedTrackRecordCard(
+                title: request.requestNumber,
+                subtitle: request.serviceLabel,
+                statuses: [FeedTrackStatusBadge(request.status)],
+                onTap: () => setState(() {
+                  _currentTabIndex = 2;
+                  _activeView = 'request';
+                }),
+              ),
+        ],
         const SizedBox(height: 16),
         ElevatedButton(
-          style: ElevatedButton.styleFrom(
-            backgroundColor: const Color(0xFF1E293B),
-            padding: const EdgeInsets.symmetric(vertical: 14),
-          ),
           onPressed: () {
             setState(() {
               _activeView = 'products';
@@ -338,29 +819,17 @@ class _CustomerDashboardUIState extends State<CustomerDashboardUI> {
           },
           child: const Text(
             'Browse all products',
-            style: TextStyle(
-              color: Colors.white,
-              fontWeight: FontWeight.bold,
-            ),
+            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
           ),
         ),
-        const SizedBox(height: 24),
-
-        const Text(
-          'Quick Actions',
-          style: TextStyle(
-            color: AppTheme.darkTeal,
-            fontSize: 18,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 16),
+        const DashboardSectionTitle('Quick Actions'),
+        const SizedBox(height: 8),
 
         _buildActionTile(
           Icons.grid_view_rounded,
           'Browse Products',
           'See all feeds for sale',
-          Colors.green,
           () {
             setState(() {
               _activeView = 'products';
@@ -372,7 +841,6 @@ class _CustomerDashboardUIState extends State<CustomerDashboardUI> {
           Icons.shopping_cart_outlined,
           'My Cart',
           '$_cartCount items ready',
-          Colors.blue,
           () {
             setState(() => _activeView = 'cart');
           },
@@ -381,8 +849,8 @@ class _CustomerDashboardUIState extends State<CustomerDashboardUI> {
           Icons.build_outlined,
           'Request Service',
           'Submit custom feed requests',
-          Colors.orange,
           () {
+            context.read<ServiceRequestProvider>().loadHistory();
             setState(() {
               _activeView = 'request';
               _currentTabIndex = 2;
@@ -393,7 +861,6 @@ class _CustomerDashboardUIState extends State<CustomerDashboardUI> {
           Icons.receipt_long_outlined,
           'My Orders',
           'Track active requests',
-          Colors.orange,
           () {
             setState(() {
               _activeView = 'orders';
@@ -405,7 +872,6 @@ class _CustomerDashboardUIState extends State<CustomerDashboardUI> {
           Icons.history_outlined,
           'Order History',
           'Completed purchases',
-          Colors.green,
           () {
             setState(() => _activeView = 'history');
           },
@@ -414,243 +880,218 @@ class _CustomerDashboardUIState extends State<CustomerDashboardUI> {
     );
   }
 
-  Widget _buildProductsView() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _buildHeaderSection(
-          'Available Feed Products',
-          'Browse all feed products available for order.',
-        ),
-        const SizedBox(height: 12),
-        _buildFeedProductsContent(),
-      ],
-    );
-  }
-
   Widget _buildDetailsView() {
-    final product = _selectedProduct;
+    final catalog = context.watch<FeedProvider>();
+    final product = _currentProduct(catalog);
 
     if (product == null) {
-      return _buildFeedMessage('No product selected.');
+      return _buildFeedMessage(
+        catalog.error ?? 'This product is no longer available.',
+      );
     }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        IconButton(
-          alignment: Alignment.centerLeft,
-          onPressed: () {
-            setState(() => _activeView = 'products');
-          },
-          icon: const Icon(Icons.arrow_back),
-        ),
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(16),
+    return FeedTrackSurface(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(
+            height: 160,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: AppTheme.platinum,
+                borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: _productImage(product),
+              ),
+            ),
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+          const SizedBox(height: 16),
+          Text(
+            _productMetadata(product).join(' · '),
+            style: Theme.of(context).textTheme.labelLarge,
+          ),
+          const SizedBox(height: 8),
+          for (final (index, price) in _displayPrices(product).indexed)
+            Text(
+              price,
+              style:
+                  (index == 0
+                          ? Theme.of(context).textTheme.titleLarge
+                          : Theme.of(context).textTheme.bodyMedium)
+                      ?.copyWith(
+                        color: AppTheme.blackForest,
+                        fontWeight: FontWeight.w700,
+                      ),
+            ),
+          Text(_stockLabel(product)),
+          for (final charge in _rawMaterialCharges(product)) Text(charge),
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: FeedTrackStatusBadge(_stockStatus(product)),
+          ),
+          const SizedBox(height: 12),
+          if (product['description'] case final String description
+              when description.isNotEmpty)
+            Text(description, style: const TextStyle(color: Colors.grey)),
+          const Divider(height: 28),
+          const Text('Quantity', style: TextStyle(fontWeight: FontWeight.bold)),
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              SizedBox(
-                height: 180,
-                child: Image.asset(
-                  FeedAssets.sackForCategory(product['category']),
-                  fit: BoxFit.contain,
-                ),
+              IconButton(
+                tooltip: 'Decrease quantity',
+                onPressed: () {
+                  if (_selectedQuantity > 100) {
+                    setState(() => _selectedQuantity -= 100);
+                  }
+                },
+                icon: const Icon(Icons.remove_circle_outline),
               ),
-              const SizedBox(height: 16),
               Text(
-                product['name'].toString(),
+                CashierAmounts.quantity(_selectedQuantity),
                 style: const TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              Text(
-                product['category'].toString().toUpperCase(),
-                style: const TextStyle(color: Colors.grey),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                _formatCurrency((product['price'] as num?)?.toDouble()),
-                style: const TextStyle(
-                  color: AppTheme.seaGreen,
                   fontSize: 18,
                   fontWeight: FontWeight.bold,
                 ),
               ),
-              Text('Per ${product['unit']}'),
-              const SizedBox(height: 12),
-              Text(
-                product['description']?.toString() ?? '',
-                style: const TextStyle(color: Colors.grey),
+              IconButton(
+                tooltip: 'Increase quantity',
+                onPressed: _canAdd(product, _selectedQuantity + 100)
+                    ? () => setState(() => _selectedQuantity += 100)
+                    : null,
+                icon: const Icon(Icons.add_circle_outline),
               ),
-              const Divider(height: 28),
-              const Text(
-                'Quantity',
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
-              Row(
-                children: [
-                  IconButton(
-                    onPressed: () {
-                      if (_selectedQuantity > 1) {
-                        setState(() => _selectedQuantity--);
-                      }
-                    },
-                    icon: const Icon(Icons.remove_circle_outline),
-                  ),
-                  Text(
-                    '$_selectedQuantity',
-                    style: const TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  IconButton(
-                    onPressed: () {
-                      setState(() => _selectedQuantity++);
-                    },
-                    icon: const Icon(Icons.add_circle_outline),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              ElevatedButton.icon(
-                onPressed: _addToCart,
-                icon: const Icon(Icons.shopping_cart_outlined),
-                label: const Text('Add to Cart'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppTheme.blackForest,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                ),
+              IconButton(
+                tooltip: 'Enter exact quantity',
+                onPressed: _orderUnconfirmed
+                    ? null
+                    : () => _reviewQuantity(product),
+                icon: const Icon(Icons.edit_outlined),
               ),
             ],
           ),
-        ),
-      ],
+          if ((CashierAmounts.parse(product['price']) ?? 0) > 0)
+            FeedTrackAmountRow(
+              'Estimated Subtotal',
+              CashierAmounts.money(
+                _lineTotal({...product, 'quantity': _selectedQuantity}),
+              ),
+              emphasized: true,
+            ),
+          const SizedBox(height: 12),
+          ElevatedButton.icon(
+            onPressed:
+                _checkingOut ||
+                    _orderUnconfirmed ||
+                    !_canAdd(product, _selectedQuantity)
+                ? null
+                : _addToCart,
+            icon: const Icon(Icons.shopping_cart_outlined),
+            label: const Text('Add to Cart'),
+          ),
+        ],
+      ),
     );
   }
 
   Widget _buildCartView() {
+    final offline = context.watch<OfflineSync?>()?.isOffline == true;
+    final needsConnection = offline && _cartRequiresOnline;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          children: [
-            IconButton(
-              onPressed: () {
-                setState(() => _activeView = 'products');
-              },
-              icon: const Icon(Icons.arrow_back),
-            ),
-            const Text(
-              'My Cart',
-              style: TextStyle(
-                color: AppTheme.darkTeal,
-                fontSize: 22,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-
         if (_cartItems.isEmpty)
           _buildFeedMessage('Your cart is currently empty.')
         else ...[
           ..._cartItems.map((item) {
-            final price = (item['price'] as num?)?.toDouble() ?? 0;
+            final price = CashierAmounts.parse(item['price'])!;
             final quantity = item['quantity'] as int;
 
-            return Container(
-              margin: const EdgeInsets.only(bottom: 10),
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          item['name'].toString(),
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
+            return Padding(
+              padding: const EdgeInsets.only(bottom: AppTheme.cardGap),
+              child: FeedTrackSurface(
+                padding: const EdgeInsets.all(12),
+                child: Row(
+                  children: [
+                    SizedBox.square(dimension: 42, child: _productImage(item)),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            item['name'].toString(),
+                            style: const TextStyle(fontWeight: FontWeight.bold),
                           ),
-                        ),
-                        Text(
-                          '${_formatCurrency(price)} × $quantity',
-                          style: const TextStyle(color: Colors.grey),
-                        ),
-                        Text(
-                          'Subtotal: ${_formatCurrency(price * quantity)}',
-                          style: const TextStyle(
-                            color: AppTheme.seaGreen,
-                            fontWeight: FontWeight.bold,
+                          Text(
+                            '${CashierAmounts.money(price)} × ${CashierAmounts.quantity(quantity)} ${item['unit']}',
+                            style: const TextStyle(color: Colors.grey),
                           ),
-                        ),
-                      ],
+                          for (final charge in _rawMaterialCharges(item))
+                            Text(charge),
+                          Text(
+                            'Subtotal: ${CashierAmounts.money(_lineTotal(item))}',
+                            style: const TextStyle(
+                              color: AppTheme.darkTeal,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  IconButton(
-                    tooltip: 'Remove item',
-                    onPressed: () {
-                      setState(() => _cartItems.remove(item));
-                    },
-                    icon: const Icon(
-                      Icons.delete_outline,
-                      color: Colors.red,
+                    IconButton(
+                      tooltip: 'Remove item',
+                      onPressed: _checkingOut || _orderUnconfirmed
+                          ? null
+                          : () {
+                              setState(() {
+                                _cartItems.remove(item);
+                                _orderRequest = null;
+                              });
+                            },
+                      icon: const Icon(Icons.delete_outline, color: Colors.red),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             );
           }),
           const SizedBox(height: 12),
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          FeedTrackSurface(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                FeedTrackAmountRow(
+                  'Estimated Total',
+                  CashierAmounts.money(_cartTotal),
+                  emphasized: true,
+                ),
+                const SizedBox(height: 8),
                 const Text(
-                  'Total',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
-                  ),
+                  'FeedTrack verifies prices and stock when you place the order.',
                 ),
-                Text(
-                  _formatCurrency(_cartTotal),
-                  style: const TextStyle(
-                    color: AppTheme.seaGreen,
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
+                if (needsConnection)
+                  const Text('Connect to FeedTrack to order raw materials.'),
               ],
             ),
           ),
           const SizedBox(height: 16),
           ElevatedButton(
-            onPressed: _checkout,
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppTheme.blackForest,
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(vertical: 14),
+            onPressed: _checkingOut || _cartItems.isEmpty || needsConnection
+                ? null
+                : _checkout,
+            child: Text(
+              _checkingOut
+                  ? 'Saving order...'
+                  : _orderUnconfirmed
+                  ? 'Check original order'
+                  : offline && !_cartRequiresOnline
+                  ? 'Save order draft'
+                  : 'Place Order',
             ),
-            child: const Text('Place Order'),
           ),
         ],
       ],
@@ -658,223 +1099,295 @@ class _CustomerDashboardUIState extends State<CustomerDashboardUI> {
   }
 
   Widget _buildOrdersView(
-    List<Map<String, dynamic>> itemsList,
-    String title,
-    String emptyMsg,
-  ) {
+    List<OrderSummary> orders,
+    String emptyMessage, {
+    bool scrollable = false,
+  }) {
+    final provider = context.watch<OrderProvider>();
+    final status =
+        (provider.status == LoadStatus.initial ||
+                provider.status == LoadStatus.loading) &&
+            provider.orders.isEmpty
+        ? const Center(child: CircularProgressIndicator())
+        : provider.status == LoadStatus.error
+        ? OutlinedButton(
+            onPressed: provider.loadOrders,
+            child: Text(provider.error ?? 'Unable to load orders. Retry'),
+          )
+        : orders.isEmpty
+        ? FeedTrackEmptyState(emptyMessage)
+        : null;
+    if (scrollable) {
+      return ListView.builder(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(AppTheme.pageInset),
+        itemCount: orders.length + (status == null ? 0 : 1),
+        itemBuilder: (_, index) {
+          if (status == null) return _orderCard(provider, orders[index]);
+          if (index == 0) return status;
+          return _orderCard(provider, orders[index - 1]);
+        },
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(
-          title,
-          style: const TextStyle(
-            color: AppTheme.darkTeal,
-            fontSize: 22,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-        const SizedBox(height: 12),
-        if (itemsList.isEmpty)
-          Container(
-            padding: const EdgeInsets.all(24),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: Text(
-              emptyMsg,
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: Colors.grey),
-            ),
-          )
-        else
-          ...itemsList.map((order) {
-            final statusColor = _getStatusColor(order['status']);
-
-            return Container(
-              margin: const EdgeInsets.only(bottom: 8),
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(12),
-                border: Border(
-                  left: BorderSide(color: statusColor, width: 4),
-                ),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          order['id'],
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 16,
-                          ),
-                        ),
-                        Text(
-                          '${order['createdAt']} | ${order['itemCount']} items',
-                          style: const TextStyle(
-                            color: Colors.grey,
-                            fontSize: 12,
-                          ),
-                        ),
-                        if (order['summary'] != null)
-                          Text(
-                            order['summary'],
-                            style: const TextStyle(
-                              color: Colors.grey,
-                              fontSize: 12,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Text(
-                        order['kind'] == 'service_request'
-                            ? 'For review'
-                            : _formatCurrency(order['total']),
-                        style: const TextStyle(fontWeight: FontWeight.bold),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        order['status'].toString().toUpperCase(),
-                        style: TextStyle(
-                          color: statusColor,
-                          fontSize: 10,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            );
-          }),
+        ?status,
+        for (final order in orders) _orderCard(provider, order),
       ],
     );
   }
 
+  Widget _orderCard(OrderProvider provider, OrderSummary order) =>
+      FeedTrackRecordCard(
+        title: order.orderNumber.isEmpty ? '#${order.id}' : order.orderNumber,
+        subtitle: [
+          if (order.orderDate != null) order.orderDate!,
+          ...order.items.map(
+            (item) =>
+                '${item.feedName} × ${item.quantity} ${item.unit ?? ''}'.trim(),
+          ),
+        ].join('\n'),
+        value: feedTrackMoney(order.totalAmount),
+        statuses: feedTrackOrderBadges(order),
+        onTap: () => Navigator.of(context).push<void>(
+          MaterialPageRoute(
+            builder: (_) => OrderDetailsScreen(
+              orderId: order.id,
+              service: provider.orderService,
+              customerView: true,
+              actions: (saved, reload) => CustomerOrderActions(
+                order: saved,
+                service: provider.orderService,
+                refresh: () {
+                  provider.reloadOrdersAfterAction();
+                  reload();
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+
   Widget _buildRequestServiceView() {
+    final provider = context.watch<ServiceRequestProvider>();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Text(
-          'Request Service',
-          style: TextStyle(
-            color: AppTheme.darkTeal,
-            fontSize: 22,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-        const SizedBox(height: 4),
-        const Text(
-          'Ask for special feed types or custom service requirements.',
-          style: TextStyle(
-            color: AppTheme.darkTeal,
-            fontSize: 12,
-          ),
-        ),
-        const SizedBox(height: 16),
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(16),
-          ),
+        FeedTrackSurface(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              TextField(
-                controller: _feedTypeController,
+              const DashboardSectionTitle('Request Details'),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<CustomerServiceType>(
+                initialValue: _serviceType,
+                isExpanded: true,
                 decoration: const InputDecoration(
-                  labelText: 'Requested feed type',
-                  hintText: 'e.g. Custom layer booster',
+                  labelText: 'Service type',
                   border: OutlineInputBorder(),
                 ),
+                items: [
+                  for (final type in CustomerServiceType.values)
+                    DropdownMenuItem(value: type, child: Text(type.label)),
+                ],
+                onChanged: provider.submitting
+                    ? null
+                    : (type) {
+                        if (type == null) return;
+                        setState(() {
+                          _serviceType = type;
+                          _serviceToken = null;
+                        });
+                      },
               ),
               const SizedBox(height: 12),
-              TextField(
-                controller: _quantityController,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: 'Estimated quantity',
-                  hintText: 'Optional quantity',
-                  border: OutlineInputBorder(),
-                ),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    flex: 3,
+                    child: TextField(
+                      controller: _quantityController,
+                      enabled: !provider.submitting,
+                      onChanged: (_) => setState(() {
+                        _serviceToken = null;
+                        _quantityError = null;
+                      }),
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      decoration: InputDecoration(
+                        labelText: 'Estimated quantity',
+                        errorText: _quantityError,
+                        errorMaxLines: 4,
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 2,
+                    child: DropdownButtonFormField<String>(
+                      initialValue: _serviceUnit,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Unit',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: const [
+                        DropdownMenuItem(value: 'kg', child: Text('kg')),
+                        DropdownMenuItem(value: 'sack', child: Text('Sacks')),
+                      ],
+                      onChanged: provider.submitting
+                          ? null
+                          : (unit) {
+                              if (unit == null) return;
+                              setState(() {
+                                _serviceUnit = unit;
+                                _serviceToken = null;
+                              });
+                            },
+                    ),
+                  ),
+                ],
               ),
               const SizedBox(height: 12),
+
               TextField(
                 controller: _detailsController,
+                enabled: !provider.submitting,
+                onChanged: (_) => _serviceToken = null,
+                maxLength: 2000,
                 maxLines: 3,
-                decoration: const InputDecoration(
-                  labelText: 'Special instructions',
-                  hintText: 'Describe special services needed',
-                  border: OutlineInputBorder(),
+                decoration: InputDecoration(
+                  labelText:
+                      _serviceType == CustomerServiceType.customFeedFormulation
+                      ? 'Desired formulation'
+                      : 'Special instructions',
+                  hintText:
+                      _serviceType == CustomerServiceType.customFeedFormulation
+                      ? 'Feed type, ingredients, amounts or percentages, and instructions'
+                      : null,
+                  border: const OutlineInputBorder(),
                 ),
               ),
               const SizedBox(height: 16),
               ElevatedButton(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.green,
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                ),
-                onPressed: _submitServiceRequest,
-                child: const Text(
-                  'Submit request',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.bold,
-                  ),
+                onPressed: provider.submitting || _confirmingService
+                    ? null
+                    : _submitServiceRequest,
+                child: Text(
+                  provider.submitting
+                      ? 'Submitting request...'
+                      : 'Submit request',
                 ),
               ),
             ],
           ),
         ),
+        const SizedBox(height: AppTheme.sectionGap),
+        const DashboardSectionTitle('Service Request History'),
+        const SizedBox(height: 8),
+        if (provider.historyStatus == LoadStatus.loading &&
+            provider.requests.isEmpty)
+          const Center(child: CircularProgressIndicator())
+        else if (provider.historyStatus == LoadStatus.error)
+          Text(provider.historyError ?? 'Unable to load service requests.')
+        else if (provider.historyStatus == LoadStatus.empty)
+          const Text('No service requests yet.'),
+        for (final request in provider.requests)
+          FeedTrackRecordCard(
+            title: request.requestNumber,
+            subtitle:
+                '${request.serviceLabel} · ${MaterialLocalizations.of(context).formatShortDate(request.createdAt.toLocal())}',
+            value: '${request.quantity} ${request.unit}',
+            statuses: [FeedTrackStatusBadge(request.status)],
+            onTap: () => showDialog<void>(
+              context: context,
+              builder: (context) => FeedTrackDetailDialog(
+                title: Text(request.requestNumber),
+                content: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      request.serviceLabel,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    Text('${request.quantity} ${request.unit}'),
+                    Text(
+                      MaterialLocalizations.of(context)
+                          .formatShortDate(request.createdAt.toLocal()),
+                    ),
+                    const SizedBox(height: 8),
+                    FeedTrackStatusBadge(request.status),
+                    const Divider(),
+                    Text(
+                      'Instructions',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    Text(request.instructions ?? 'No instructions provided.'),
+                  ],
+                ),
+              ),
+            ),
+          ),
       ],
     );
   }
 
   Widget _buildProfileView() {
-    final user = context.watch<AuthProvider>().user;
+    final auth = context.watch<AuthProvider>();
+    final user = auth.user;
+    final offline = context.watch<OfflineSync?>()?.isOffline == true;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Text(
-          'Customer Profile',
-          style: TextStyle(
-            color: AppTheme.darkTeal,
-            fontSize: 22,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-        const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(16),
-          ),
+        FeedTrackSurface(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _buildProfileRow('FULL NAME', user?.name ?? 'Customer'),
+              const DashboardSectionTitle('Personal Information'),
+              const SizedBox(height: 12),
+              _buildProfileRow('Full Name', user?.name ?? 'Customer'),
               const Divider(),
-              _buildProfileRow('EMAIL', user?.email ?? ''),
+              _buildProfileRow('Email', user?.email ?? ''),
               const Divider(),
-              _buildProfileRow('PHONE', user?.phone ?? ''),
+              _buildProfileRow('Phone', user?.phone ?? ''),
               const Divider(),
-              _buildProfileRow('ADDRESS', user?.address ?? ''),
+              _buildProfileRow('Address', user?.address ?? ''),
+              if (user?.businessName case final name?) ...[
+                const Divider(),
+                _buildProfileRow('Business Name', name),
+              ],
             ],
           ),
         ),
         const SizedBox(height: 16),
+        if (user != null)
+          FilledButton(
+            onPressed: offline
+                ? null
+                : () async {
+                    final saved = await showDialog<bool>(
+                      context: context,
+                      barrierDismissible: false,
+                      builder: (_) => CustomerProfileEditor(
+                        user: user,
+                        save: auth.updateCustomerProfile,
+                      ),
+                    );
+                    if (mounted && saved == true) {
+                      await _showConfirmation(
+                        'Profile updated',
+                        'Your details were saved.',
+                      );
+                    }
+                  },
+            child: const Text('Edit Profile'),
+          ),
+        if (offline) const Text('Connect to FeedTrack to update your profile.'),
         TextButton(
           onPressed: () async {
             await context.read<AuthProvider>().logout();
@@ -894,145 +1407,63 @@ class _CustomerDashboardUIState extends State<CustomerDashboardUI> {
 
   // --- Helper Layout Builders ---
 
-  Widget _buildHeaderSection(String title, String subtitle) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          title,
-          style: const TextStyle(
-            color: AppTheme.darkTeal,
-            fontSize: 20,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          subtitle,
-          style: const TextStyle(
-            color: AppTheme.darkTeal,
-            fontSize: 12,
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildProductGrid(List<Map<String, dynamic>> productsList) {
-    return GridView.builder(
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 2,
-        childAspectRatio: 0.75,
-        crossAxisSpacing: 12,
-        mainAxisSpacing: 12,
+  Widget _productRow(
+    List<Map<String, dynamic>> products,
+    int start,
+    int columns,
+  ) {
+    if (products.length == 1) columns = 1;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: AppTheme.cardGap),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: AppTheme.cardGap,
+        children: [
+          for (var slot = 0; slot < columns; slot++)
+            Expanded(
+              child: start + slot < products.length
+                  ? _productCard(products[start + slot])
+                  : const SizedBox.shrink(),
+            ),
+        ],
       ),
-      itemCount: productsList.length,
-      itemBuilder: (context, index) {
-        final product = productsList[index];
-
-        return InkWell(
-          onTap: () => _openProduct(product),
-          child: Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Container(
-                    width: double.infinity,
-                    decoration: BoxDecoration(
-                      color: AppTheme.mutedSurface,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.all(10),
-                      child: Image.asset(
-                        FeedAssets.sackForCategory(product['category']),
-                        fit: BoxFit.contain,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  product['name'],
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 14,
-                  ),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                Text(
-                  product['category'].toString().toUpperCase(),
-                  style: const TextStyle(
-                    color: Colors.grey,
-                    fontSize: 10,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  _formatCurrency(product['price']),
-                  style: const TextStyle(
-                    color: AppTheme.seaGreen,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13,
-                  ),
-                ),
-                Text(
-                  'Per ${product['unit']}',
-                  style: const TextStyle(
-                    color: Colors.grey,
-                    fontSize: 10,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
     );
   }
+
+  Widget _productCard(Map<String, dynamic> product) => FeedProductCard(
+    name: product['name'] as String,
+    image: _productImage(product),
+    metadata: _productMetadata(product).join(' · '),
+    prices: _displayPrices(product),
+    stock: _stockLabel(product),
+    status: FeedTrackStatusBadge(_stockStatus(product)),
+    onOpen: () => _openProduct(product),
+  );
+
+  List<String> _displayPrices(Map<String, dynamic> product) => [
+    if (CashierAmounts.parse(product['price']) case final price? when price > 0)
+      _productPrice(product)
+    else
+      'Price unavailable',
+    if (product['alternatePrice'] case final double price when price > 0)
+      '${feedTrackMoney(price)} per ${product['alternateUnit']}',
+  ];
 
   Widget _buildActionTile(
     IconData icon,
     String title,
     String subtitle,
-    Color color,
     VoidCallback onTap,
   ) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      child: ListTile(
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-        ),
-        tileColor: Colors.white,
-        leading: CircleAvatar(
-          backgroundColor: color.withValues(alpha: 0.1),
-          child: Icon(icon, color: color),
-        ),
-        title: Text(
-          title,
-          style: const TextStyle(fontWeight: FontWeight.bold),
-        ),
-        subtitle: Text(
-          subtitle,
-          style: const TextStyle(fontSize: 12),
-        ),
-        trailing: const Icon(
-          Icons.chevron_right,
-          color: Colors.grey,
-        ),
-        onTap: onTap,
+    return FeedTrackRecordCard(
+      title: title,
+      subtitle: subtitle,
+      leading: CircleAvatar(
+        radius: 14,
+        backgroundColor: AppTheme.platinum,
+        child: Icon(icon, color: AppTheme.darkTeal, size: 16),
       ),
+      onTap: onTap,
     );
   }
 
@@ -1043,18 +1474,15 @@ class _CustomerDashboardUIState extends State<CustomerDashboardUI> {
         Text(
           label,
           style: const TextStyle(
-            color: Colors.green,
-            fontSize: 10,
-            fontWeight: FontWeight.bold,
+            color: AppTheme.darkTeal,
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
           ),
         ),
         const SizedBox(height: 2),
         Text(
           value,
-          style: const TextStyle(
-            fontSize: 15,
-            fontWeight: FontWeight.w600,
-          ),
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
         ),
       ],
     );
@@ -1064,118 +1492,94 @@ class _CustomerDashboardUIState extends State<CustomerDashboardUI> {
 
   @override
   Widget build(BuildContext context) {
-    Widget content;
-
-    switch (_activeView) {
-      case 'home':
-        content = _buildHomeView();
-        break;
-      case 'products':
-        content = _buildProductsView();
-        break;
-      case 'request':
-        content = _buildRequestServiceView();
-        break;
-      case 'details':
-        content = _buildDetailsView();
-        break;
-      case 'cart':
-        content = _buildCartView();
-        break;
-      case 'orders':
-        content = _buildOrdersView(
+    final (title, content) = switch (_activeView) {
+      'products' => ('Products', _buildProductCatalog()),
+      'request' => ('Request Service', _buildRequestServiceView()),
+      'details' => (
+        _selectedProduct?['name'].toString() ?? 'Product Details',
+        _buildDetailsView(),
+      ),
+      'cart' => ('My Cart', _buildCartView()),
+      'orders' => (
+        'My Orders',
+        _buildOrdersView(
           _ordersForDisplay(),
-          'My Orders',
           'No active orders found.',
-        );
-        break;
-      case 'history':
-        content = _buildOrdersView(
-          _orderHistory,
-          'Order History',
+          scrollable: true,
+        ),
+      ),
+      'history' => (
+        'Order History',
+        _buildOrdersView(
+          _ordersForDisplay()
+              .where(
+                (order) =>
+                    order.orderStatus == 'completed' ||
+                    order.orderStatus == 'cancelled',
+              )
+              .toList(),
           'No completed orders yet.',
-        );
-        break;
-      case 'profile':
-        content = _buildProfileView();
-        break;
-      default:
-        content = _buildHomeView();
-    }
+          scrollable: true,
+        ),
+      ),
+      'profile' => ('Profile', _buildProfileView()),
+      _ => ('Home', _buildHomeView()),
+    };
+    final user = context.watch<AuthProvider>().user;
+    final offline = context.watch<OfflineSync?>()?.isOffline == true;
+
+    final refresh = switch (_activeView) {
+      'products' => context.read<FeedProvider>().loadFeeds,
+      'orders' || 'history' => context.read<OrderProvider>().loadOrders,
+      'request' => context.read<ServiceRequestProvider?>()?.loadHistory,
+      _ => null,
+    };
+    final ownScroll =
+        _activeView == 'products' ||
+        _activeView == 'orders' ||
+        _activeView == 'history';
+    final scroll = ownScroll
+        ? content
+        : SingleChildScrollView(
+            physics: refresh == null
+                ? null
+                : const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(
+              AppTheme.pageInset,
+              8,
+              AppTheme.pageInset,
+              AppTheme.pageInset,
+            ),
+            child: content,
+          );
 
     return Scaffold(
       backgroundColor: AppTheme.platinum,
-      appBar: AppBar(
-        backgroundColor: AppTheme.blackForest,
-        elevation: 0,
-        title: Row(
-          children: [
-            Image.asset(
-              'assets/images/mbrlc.png',
-              width: 34,
-              height: 34,
-              errorBuilder: (_, _, _) => const CircleAvatar(
-                backgroundColor: Colors.white24,
-                child: Icon(
-                  Icons.storefront,
-                  color: Colors.white,
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'FeedTrack',
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.white,
-                  ),
-                ),
-                const Text(
-                  'Customer mobile',
-                  style: TextStyle(
-                    fontSize: 10,
-                    color: Colors.white70,
-                  ),
-                ),
-              ],
-            ),
-          ],
+      appBar: DashboardIdentityHeader(
+        textScale: MediaQuery.textScalerOf(context).scale(16) / 16,
+        identity: user?.name ?? 'Customer',
+        subtitle: 'FeedTrack Customer',
+        avatar: Image.asset(
+          'assets/images/mbrlc.png',
+          width: 34,
+          height: 34,
+          errorBuilder: (_, _, _) => const CircleAvatar(
+            radius: 18,
+            backgroundColor: Colors.white24,
+            child: Icon(Icons.storefront, size: 20, color: Colors.white),
+          ),
         ),
         actions: [
-          Stack(
-            children: [
-              IconButton(
-                icon: const Icon(
-                  Icons.shopping_cart_outlined,
-                  color: Colors.white,
-                ),
-                onPressed: () => setState(() => _activeView = 'cart'),
-              ),
-              if (_cartCount > 0)
-                Positioned(
-                  right: 8,
-                  top: 8,
-                  child: Container(
-                    padding: const EdgeInsets.all(4),
-                    decoration: const BoxDecoration(
-                      color: AppTheme.yellowGreen,
-                      shape: BoxShape.circle,
-                    ),
-                    child: Text(
-                      '$_cartCount',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 10,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ),
-                ),
-            ],
+          IconButton(
+            tooltip: 'Open cart',
+            onPressed: () => setState(() => _activeView = 'cart'),
+            icon: Badge(
+              isLabelVisible: _cartCount > 0,
+              backgroundColor: AppTheme.yellowGreen,
+              textColor: AppTheme.darkTeal,
+              label: Text('$_cartCount'),
+              child: const Icon(Icons.shopping_cart_outlined),
+            ),
           ),
         ],
       ),
@@ -1183,13 +1587,52 @@ class _CustomerDashboardUIState extends State<CustomerDashboardUI> {
         child: Theme(
           data: Theme.of(context).copyWith(
             textTheme: Theme.of(context).textTheme.apply(
-                  bodyColor: AppTheme.darkTeal,
-                  displayColor: AppTheme.darkTeal,
-                ),
+              bodyColor: AppTheme.darkTeal,
+              displayColor: AppTheme.darkTeal,
+            ),
           ),
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(16.0),
-            child: content,
+          child: Column(
+            children: [
+              DashboardPageTitle(
+                title: title,
+                action: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_activeView == 'home')
+                      IconButton(
+                        tooltip: 'Refresh dashboard',
+                        onPressed: _refreshSyncedRequests,
+                        icon: const Icon(Icons.refresh),
+                      ),
+                    if (_activeView == 'details' || _activeView == 'cart')
+                      IconButton(
+                        tooltip: 'Back to products',
+                        onPressed: () => setState(() {
+                          _activeView = 'products';
+                          _currentTabIndex = 1;
+                        }),
+                        icon: const Icon(Icons.arrow_back),
+                      ),
+                    const DashboardSyncCenterAction(),
+                  ],
+                ),
+              ),
+              OfflineSyncBanner(
+                onSynchronized: _refreshSyncedRequests,
+                onReconnect: _refreshSyncedRequests,
+                visible: offline,
+                showSyncAction: false,
+              ),
+              Expanded(
+                child: refresh == null
+                    ? scroll
+                    : DashboardRefresh(
+                        key: ValueKey(_activeView),
+                        onRefresh: refresh,
+                        child: scroll,
+                      ),
+              ),
+            ],
           ),
         ),
       ),
@@ -1211,6 +1654,7 @@ class _CustomerDashboardUIState extends State<CustomerDashboardUI> {
                 _activeView = 'products';
                 break;
               case 2:
+                context.read<ServiceRequestProvider>().loadHistory();
                 _activeView = 'request';
                 break;
               case 3:
