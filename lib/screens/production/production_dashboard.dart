@@ -25,6 +25,8 @@ import '../../providers/feed_provider.dart';
 import '../../providers/inventory_provider.dart';
 import '../../providers/order_provider.dart';
 import '../../providers/production_batch_provider.dart';
+import '../../providers/production_offline_provider.dart';
+import '../../widgets/production_offline_status_card.dart';
 
 import '../orders/order_details.dart';
 import 'inventory_preview.dart';
@@ -276,6 +278,8 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
         dashboard.productionStatus == LoadStatus.loading;
     final unavailable = dashboard.productionStatus == LoadStatus.error;
     final incomplete = summary?.completedDeliveries == null;
+    final offline = context.watch<OfflineSync?>()?.isOffline ?? false;
+    final productionOffline = context.read<ProductionOfflineProvider?>();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -333,6 +337,11 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
           ),
         ),
         const SizedBox(height: 12),
+        if (productionOffline != null)
+          ProductionOfflineStatusCard(
+            provider: productionOffline,
+            offline: offline,
+          ),
         Row(
           children: [
             const Expanded(child: DashboardSectionTitle('Inventory')),

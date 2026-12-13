@@ -35,6 +35,9 @@ class FeedFormula {
 
   double get baseQuantity => baseQuantityKg / 1000;
 
+  bool matchesOption(FeedFormulaOption option) =>
+      option.id == id && option.revision == version;
+
   const FeedFormula._({
     required this.id,
     required this.feedId,

@@ -50,24 +50,17 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
   Future<FeedFormula>? _formula;
   FeedFormula? _activeFormula;
   int? _formulaId;
+  int? _lastLoadedFormulaId;
   int _formulaRequest = 0;
   String? _lossReason;
   ProductionBatchRequest? _submission;
   String? _inputError;
   bool _saving = false;
+  bool _formulaRefreshRequired = false;
 
   Future<List<FeedFormulaOption>> _loadOptions() async {
-    List<FeedFormulaOption> options;
-    var useCachedFormula = false;
-    try {
-      options = await _formulaService.getOptions(widget.feed.id);
-    } on ApiException catch (error) {
-      if (!error.transportFailure) rethrow;
-      // An offline account may have a saved formula without a saved list.
-      options = const [];
-      useCachedFormula = true;
-    }
-    if (mounted && (useCachedFormula || options.length == 1)) {
+    final options = await _formulaService.getOptions(widget.feed.id);
+    if (mounted && options.length == 1) {
       final formula = await _loadFormula();
       if (mounted) _formula = Future.value(formula);
     }
@@ -77,12 +70,19 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
   Future<FeedFormula> _loadFormula([int? id]) async {
     final request = ++_formulaRequest;
     _activeFormula = null;
-    _editedIngredients.clear();
     final formula = await _formulaService.getFormula(
       widget.feed.id,
       formulaId: id,
     );
     if (mounted && request == _formulaRequest) {
+      if (formula.id == _lastLoadedFormulaId) {
+        _editedIngredients.retainAll(
+          formula.items.map((item) => item.rawMaterialId),
+        );
+      } else {
+        _editedIngredients.clear();
+      }
+      _lastLoadedFormulaId = formula.id;
       _activeFormula = formula;
       _updateSuggestedAmounts();
     }
@@ -152,7 +152,7 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
   }
 
   Future<void> _save(FeedFormula formula) async {
-    if (_saving) return;
+    if (_saving || _formulaRefreshRequired) return;
     final planned = _plannedKg;
     final output = parseProductionKg(_output.text);
     final recoverable = _recoverableKg;
@@ -183,6 +183,14 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
         action: 'Save batch',
       );
       if (!mounted || !confirmed) return;
+      if (_submission == null) {
+        await _formulaService.verifyForProduction(
+          widget.feed.id,
+          formula,
+          formulaId: _formulaId,
+        );
+        if (!mounted) return;
+      }
       final request = _submission ??= ProductionBatchRequest.measured(
         feedId: widget.feed.id,
         batchDate: _productionDate,
@@ -275,12 +283,10 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
       }
     } on ApiException catch (failure) {
       if (!mounted) return;
-      if (failure.code == 'formula_changed') {
+      if (failure.code == 'formula_changed' ||
+          failure.code == 'formula_refresh_required') {
         setState(() {
-          _submission = null;
-          _formula = null;
-          _formulaId = null;
-          _options = _loadOptions();
+          _formulaRefreshRequired = true;
           _inputError = failure.message;
         });
       } else if (failure.statusCode == 400 || failure.statusCode == 422) {
@@ -460,6 +466,11 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
             );
           },
         ),
+        if (_formulaRefreshRequired)
+          OutlinedButton(
+            onPressed: _saving ? null : _refreshFormulas,
+            child: const Text('Reload current formulation'),
+          ),
         TextButton(
           onPressed: _saving ? null : widget.onClose,
           child: const Text('Close form'),
@@ -470,6 +481,8 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
 
   void _refreshFormulas() {
     setState(() {
+      _formulaRefreshRequired = false;
+      _inputError = null;
       _formula = null;
       _formulaId = null;
       _activeFormula = null;
@@ -480,7 +493,7 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
   }
 
   void _selectFormula(int? id) {
-    if (id == null || id == _formulaId) return;
+    if (id == null || id == _formulaId || _formulaRefreshRequired) return;
     setState(() {
       _formulaId = id;
       _formula = _loadFormula(id);
@@ -747,7 +760,9 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
         const SizedBox(height: 12),
         if (_saving) const LinearProgressIndicator(),
         FilledButton(
-          onPressed: _saving ? null : () => _save(formula),
+          onPressed: _saving || _formulaRefreshRequired
+              ? null
+              : () => _save(formula),
           child: Text(_saving ? 'Saving production…' : 'Save Production'),
         ),
       ],

@@ -24,16 +24,23 @@ class ApiClient {
     final reads = offlineReads;
     final owner = options.extra['cacheScope'] as String?;
     final key = options.extra['cacheKey'] as String?;
+    var persisted = false;
     if (reads != null &&
         owner != null &&
         key != null &&
         response.extra['fromOfflineCache'] != true &&
         reads.generation == options.extra['accountGeneration'] &&
         reads.scope == owner) {
-      await reads.remember(owner, key, response.data);
+      persisted = await reads.remember(owner, key, response.data);
       if (reads.generation != options.extra['accountGeneration']) {
         throw _sessionChanged(options);
       }
+    }
+    if (OfflineReads.requireVerifiedWrite && !persisted) {
+      throw const ApiException(
+        'Production data could not be verified in local storage.',
+        code: 'cache_write_failed',
+      );
     }
     return result;
   }

@@ -24,6 +24,7 @@ class OfflineSync extends ChangeNotifier {
     this.refresh,
     this.productionHealth,
     this.currentToken,
+    this.onProductionRefresh,
     this.requireQueuedPreconditions = false,
     DateTime Function()? now,
   }) : _now = now ?? DateTime.now {
@@ -38,6 +39,7 @@ class OfflineSync extends ChangeNotifier {
   final Future<void> Function(OfflineOperation)? refresh;
   final Future<ApiHealthResult> Function()? productionHealth;
   final Future<String?> Function()? currentToken;
+  final void Function(User owner, bool force)? onProductionRefresh;
   final bool requireQueuedPreconditions;
   final _foreground = <String>{};
   final DateTime Function() _now;
@@ -295,6 +297,22 @@ class OfflineSync extends ChangeNotifier {
             createdAt: _now(),
           );
       if (health.isUnreachable) {
+        final verify = reads.verifyOfflineProduction;
+        if (existing == null && verify != null) {
+          final feedId = body['feed_id'];
+          final formulaId = body['formula_id'];
+          final revision = body['formula_version'];
+          if (feedId is! int ||
+              formulaId is! int ||
+              revision is! String ||
+              !await verify(feedId, formulaId, revision)) {
+            throw const ApiException(
+              'Connect to FeedTrack and refresh production data before saving a new offline batch.',
+              code: 'formula_refresh_required',
+            );
+          }
+          if (!_selected(scope, generation)) throw _accountChanged;
+        }
         if (existing == null &&
             requireFormulaVersionForDraft &&
             body['formula_version'] == null) {
@@ -453,11 +471,29 @@ class OfflineSync extends ChangeNotifier {
         _probeFailures = 0;
         return;
       }
+
+      final generation = reads.generation;
+      final previousSync = lastSync;
+
       await withOfflineLock(
         selected,
         () => _drain(selected, user, needsRevalidation),
       );
-      if (!isOffline) _probeFailures = 0;
+
+      if (!isOffline) {
+        _probeFailures = 0;
+      }
+
+      if (_selected(selected, generation) &&
+          _networkAvailable &&
+          connection == OfflineConnection.online &&
+          user.role == User.roleProductionStaff &&
+          user.isApproved) {
+        onProductionRefresh?.call(
+          user,
+          needsRevalidation || previousSync != lastSync,
+        );
+      }
     } on TimeoutException {
       _probeFailures++;
       _setConnection(OfflineConnection.offline);
@@ -701,9 +737,25 @@ class OfflineSync extends ChangeNotifier {
     await _save(scope, confirmed);
     await _store.markSync(scope, _now());
     await _reload(scope);
+
     if (!foreground && reads.scope == scope) {
       await _refreshConfirmed(scope, confirmed, token);
     }
+
+    final owner = _user;
+
+    if (foreground &&
+        op.kind == OfflineKind.batch &&
+        !_disposed &&
+        reads.scope == scope &&
+        _networkAvailable &&
+        connection == OfflineConnection.online &&
+        owner != null &&
+        owner.role == User.roleProductionStaff &&
+        owner.isApproved) {
+      onProductionRefresh?.call(owner, true);
+    }
+
     return true;
   }
 

@@ -26,6 +26,7 @@ import 'package:feedtrack_fluttermobile/providers/feed_provider.dart';
 import 'package:feedtrack_fluttermobile/providers/inventory_provider.dart';
 import 'package:feedtrack_fluttermobile/providers/order_provider.dart';
 import 'package:feedtrack_fluttermobile/providers/production_batch_provider.dart';
+import 'package:feedtrack_fluttermobile/providers/production_offline_provider.dart';
 import 'package:feedtrack_fluttermobile/providers/sale_provider.dart';
 import 'package:feedtrack_fluttermobile/providers/service_request_provider.dart';
 import 'package:feedtrack_fluttermobile/screens/cashier/cashier_dashboard.dart';
@@ -34,12 +35,21 @@ import 'package:feedtrack_fluttermobile/screens/production/production_dashboard.
 import 'package:feedtrack_fluttermobile/services/dashboard_service.dart';
 import 'package:feedtrack_fluttermobile/services/order_service.dart';
 import 'package:feedtrack_fluttermobile/services/production_batch_service.dart';
+import 'package:feedtrack_fluttermobile/services/production_prefetch_service.dart';
 import 'package:feedtrack_fluttermobile/services/sale_service.dart';
 import 'package:feedtrack_fluttermobile/services/service_request_service.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'production_formulation_cache_test.dart'
+    show
+        FixtureProductionApi,
+        FixtureProductionSession,
+        MemoryOfflineStorage,
+        productionStaff,
+        token;
 
 class _EmptySales extends SaleService {
   @override
@@ -1220,6 +1230,67 @@ void main() {
     expect(find.text('Sale Saved'), findsOneWidget);
   });
 
+  testWidgets('Production Home offers a working offline data refresh', (
+    tester,
+  ) async {
+    final reads = OfflineReads(OfflineStore(MemoryOfflineStorage()))
+      ..select(productionStaff);
+    ApiClient.offlineReads = reads;
+    final client = ApiClient(storageService: FixtureProductionSession());
+    final server = FixtureProductionApi();
+    client.dio.httpClientAdapter = server;
+    final offline = ProductionOfflineProvider(
+      prefetch: ProductionPrefetchService(apiClient: client, reads: reads),
+      authorize: (_) async => token,
+    );
+    addTearDown(() {
+      offline.dispose();
+      client.dio.close();
+      ApiClient.offlineReads = null;
+    });
+    await tester.runAsync(() => offline.select(productionStaff));
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: offline,
+        child: _wrapWithProviders(
+          child: const ProductionDashboardScreen(),
+          feedProvider: _loadedFeedProvider(),
+          inventoryProvider: _loadedInventoryProvider(),
+          orderProvider: _loadedOrderProvider(),
+          dashboardProvider: _HomeSummary(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.home_outlined));
+    await tester.pumpAndSettle();
+    expect(find.text('Production Offline Data'), findsOneWidget);
+    expect(find.text('Not downloaded'), findsOneWidget);
+    final refresh = tester.widget<TextButton>(
+      find.widgetWithText(TextButton, 'Refresh production data'),
+    );
+    await tester.runAsync(() async {
+      final complete = Completer<void>();
+      offline.addListener(() {
+        if (!complete.isCompleted &&
+            (offline.state?.lastSuccessfulDownload != null ||
+                offline.state?.failure != null)) {
+          complete.complete();
+        }
+      });
+      refresh.onPressed!();
+      await complete.future.timeout(const Duration(seconds: 5));
+    });
+    await tester.pumpAndSettle();
+    expect(server.requested, isNotEmpty, reason: offline.state?.failure);
+    expect(find.text('Ready for offline production'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('production dashboard renders provider summaries and orders', (
     tester,
   ) async {
@@ -1888,7 +1959,7 @@ void main() {
   });
 
   testWidgets(
-    'production entry selects a recipe, previews measured output and handles stock rejection',
+    'production entry preserves its draft after a revision change and handles stock rejection',
     (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(390, 844);
@@ -1896,7 +1967,7 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       final batches = _WritableBatches();
       final client = ApiClient();
-      final revision = 'a' * 64;
+      var revision = 'a' * 64;
       var formulationReads = 0;
       client.dio.interceptors.clear();
       client.dio.interceptors.add(
@@ -2083,6 +2154,35 @@ void main() {
       await tester.ensureVisible(remarks);
       await tester.enterText(remarks, 'Residue held in bin 1.');
       await tester.pumpAndSettle();
+      revision = 'c' * 64;
+      await tester.ensureVisible(find.text('Save Production'));
+      await tester.tap(find.text('Save Production'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.text('Save batch'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(batches.attempts, 0);
+      expect(
+        find.textContaining('The selected formulation has changed'),
+        findsOneWidget,
+      );
+      expect(tester.widget<TextField>(quantity).controller?.text, '48');
+      expect(tester.widget<TextField>(output).controller?.text, '47');
+      expect(tester.widget<TextField>(actual).controller?.text, '48.125');
+      final reload = find.text('Reload current formulation');
+      await tester.ensureVisible(reload);
+      await tester.tap(reload);
+      await tester.pumpAndSettle();
+      final selector = find.text('Approved formulation');
+      await tester.ensureVisible(selector);
+      await tester.tap(selector);
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('Hog Starter · v2').last);
+      await tester.pumpAndSettle();
+      expect(formulationReads, 2);
+      expect(tester.widget<TextField>(quantity).controller?.text, '48');
+      expect(tester.widget<TextField>(actual).controller?.text, '48.125');
       await tester.ensureVisible(find.text('Save Production'));
       await tester.tap(find.text('Save Production'));
       await tester.pump();

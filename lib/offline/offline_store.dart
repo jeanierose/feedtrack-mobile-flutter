@@ -18,12 +18,24 @@ Json? _decodeStoredJson(Object? value) {
   }
 }
 
-enum OfflineTable { snapshots, operations, metadata }
+enum OfflineTable {
+  snapshots,
+  operations,
+  metadata,
+  productionLifecycleOperations,
+}
 
 abstract interface class OfflineStorage {
   Future<Json?> read(OfflineTable table, String scope, String key);
   Future<List<Json>> list(OfflineTable table, String scope);
-  Future<void> write(OfflineTable table, String scope, String key, Json value);
+  Future<Map<String, Json?>> keyedRows(OfflineTable table, String scope);
+  Future<void> write(
+    OfflineTable table,
+    String scope,
+    String key,
+    Json value, {
+    bool insertOnly = false,
+  });
   Future<void> remove(OfflineTable table, String scope, String key);
   Future<void> clear(OfflineTable table, String scope);
 }
@@ -43,6 +55,7 @@ class OfflineStore {
   );
 
   final OfflineStorage storage;
+  void Function(String scope)? onSnapshotsCleared;
 
   Future<void> cache(String scope, String key, Object? data) => storage.write(
     OfflineTable.snapshots,
@@ -60,8 +73,39 @@ class OfflineStore {
     );
   }
 
-  Future<void> clearSnapshots(String scope) =>
-      storage.clear(OfflineTable.snapshots, scope);
+  static const _productionReadinessKey = 'production_offline_readiness_v1';
+
+  Future<void> clearSnapshots(String scope) async {
+    await storage.clear(OfflineTable.snapshots, scope);
+    onSnapshotsCleared?.call(scope);
+    await clearProductionReadiness(scope);
+  }
+
+  Future<Json?> readProductionReadiness(String scope) =>
+      storage.read(OfflineTable.metadata, scope, _productionReadinessKey);
+
+  Future<void> saveProductionReadiness(String scope, Json data) => storage
+      .write(OfflineTable.metadata, scope, _productionReadinessKey, data);
+
+  Future<void> clearProductionReadiness(String scope) =>
+      storage.remove(OfflineTable.metadata, scope, _productionReadinessKey);
+
+  Future<Json?> readProductionAuthority(String scope, String key) =>
+      storage.read(OfflineTable.metadata, scope, 'production_authority:$key');
+
+  Future<void> saveProductionAuthority(
+    String scope,
+    String key,
+    Object? data,
+  ) => storage.write(
+    OfflineTable.metadata,
+    scope,
+    'production_authority:$key',
+    {'data': data},
+  );
+
+  Future<void> clearProductionAuthority(String scope, String key) =>
+      storage.remove(OfflineTable.metadata, scope, 'production_authority:$key');
 
   Future<List<Json>> operations(String scope) =>
       storage.list(OfflineTable.operations, scope);
@@ -95,21 +139,40 @@ class OfflineStore {
 }
 
 class SqliteOfflineStorage implements OfflineStorage {
+  static const schemaVersion = 2;
   late final Future<Database> _database = _open();
 
   Future<Database> _open() async => openDatabase(
     path.join(await getDatabasesPath(), 'feedtrack-offline.db'),
-    version: 1,
-    onCreate: (db, _) async {
-      for (final table in OfflineTable.values) {
-        await db.execute(
-          'CREATE TABLE ${table.name} (scope TEXT NOT NULL, '
-          'record_key TEXT NOT NULL, value TEXT NOT NULL, '
-          'updated_at TEXT NOT NULL, PRIMARY KEY (scope, record_key))',
-        );
-      }
-    },
+    version: schemaVersion,
+    onCreate: createSchema,
+    onUpgrade: upgradeSchema,
   );
+
+  static Future<void> createSchema(Database db, int version) async {
+    for (final table in OfflineTable.values) {
+      if (version >= 2 || table != OfflineTable.productionLifecycleOperations) {
+        await _createTable(db, table);
+      }
+    }
+  }
+
+  static Future<void> upgradeSchema(
+    Database db,
+    int oldVersion,
+    int newVersion,
+  ) async {
+    if (oldVersion < 2 && newVersion >= 2) {
+      await _createTable(db, OfflineTable.productionLifecycleOperations);
+    }
+  }
+
+  static Future<void> _createTable(Database db, OfflineTable table) =>
+      db.execute(
+        'CREATE TABLE ${table.name} (scope TEXT NOT NULL, '
+        'record_key TEXT NOT NULL, value TEXT NOT NULL, '
+        'updated_at TEXT NOT NULL, PRIMARY KEY (scope, record_key))',
+      );
 
   @override
   Future<Json?> read(OfflineTable table, String scope, String key) async {
@@ -123,27 +186,45 @@ class SqliteOfflineStorage implements OfflineStorage {
 
   @override
   Future<List<Json>> list(OfflineTable table, String scope) async =>
-      (await (await _database).query(
-            table.name,
-            where: 'scope = ?',
-            whereArgs: [scope],
-          ))
-          .map((row) => _decodeStoredJson(row['value']) ?? <String, Object?>{})
-          .toList();
+      (await keyedRows(
+        table,
+        scope,
+      )).values.map((row) => row ?? <String, Object?>{}).toList();
+
+  @override
+  Future<Map<String, Json?>> keyedRows(
+    OfflineTable table,
+    String scope,
+  ) async => {
+    for (final row in await (await _database).query(
+      table.name,
+      columns: ['record_key', 'value'],
+      where: 'scope = ?',
+      whereArgs: [scope],
+    ))
+      row['record_key'] as String: _decodeStoredJson(row['value']),
+  };
 
   @override
   Future<void> write(
     OfflineTable table,
     String scope,
     String key,
-    Json value,
-  ) async {
-    await (await _database).insert(table.name, {
-      'scope': scope,
-      'record_key': key,
-      'value': jsonEncode(value),
-      'updated_at': DateTime.now().toUtc().toIso8601String(),
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    Json value, {
+    bool insertOnly = false,
+  }) async {
+    await (await _database).insert(
+      table.name,
+      {
+        'scope': scope,
+        'record_key': key,
+        'value': jsonEncode(value),
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      },
+      conflictAlgorithm: insertOnly
+          ? ConflictAlgorithm.abort
+          : ConflictAlgorithm.replace,
+    );
   }
 
   @override
@@ -184,14 +265,21 @@ class BrowserOfflineStorage implements OfflineStorage {
   }
 
   @override
-  Future<List<Json>> list(OfflineTable table, String scope) async {
+  Future<List<Json>> list(OfflineTable table, String scope) async =>
+      (await keyedRows(
+        table,
+        scope,
+      )).values.map((row) => row ?? <String, Object?>{}).toList();
+
+  @override
+  Future<Map<String, Json?>> keyedRows(OfflineTable table, String scope) async {
     final prefs = await _preferences();
     final prefix = _prefix(table, scope);
-    return [
+    return {
       for (final key in prefs.getKeys())
         if (key.startsWith(prefix))
-          _decodeStoredJson(prefs.get(key)) ?? <String, Object?>{},
-    ];
+          key.substring(prefix.length): _decodeStoredJson(prefs.get(key)),
+    };
   }
 
   @override
@@ -199,12 +287,15 @@ class BrowserOfflineStorage implements OfflineStorage {
     OfflineTable table,
     String scope,
     String key,
-    Json value,
-  ) async {
-    if (!await (await _preferences()).setString(
-      _prefix(table, scope) + key,
-      jsonEncode(value),
-    )) {
+    Json value, {
+    bool insertOnly = false,
+  }) async {
+    final prefs = await _preferences();
+    final qualified = _prefix(table, scope) + key;
+    if (insertOnly && prefs.containsKey(qualified)) {
+      throw StateError('FeedTrack already has a record at this key.');
+    }
+    if (!await prefs.setString(qualified, jsonEncode(value))) {
       throw StateError('FeedTrack could not save on this device.');
     }
   }

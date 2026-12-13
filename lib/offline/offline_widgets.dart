@@ -6,10 +6,12 @@ import 'package:provider/provider.dart';
 import '../api/api_client.dart';
 import '../app/feedtrack_ui.dart';
 import '../app/theme.dart';
+import '../providers/production_offline_provider.dart';
 import '../screens/cashier/sale_receipt_dialog.dart';
 import '../screens/orders/order_details.dart';
 import '../services/order_service.dart';
 import '../services/sale_service.dart';
+import '../widgets/production_offline_status_card.dart';
 import 'offline_gateway.dart';
 import 'offline_sync.dart';
 
@@ -86,9 +88,10 @@ String _stamp(BuildContext context, DateTime moment) {
 Future<void> showSyncCenter(BuildContext context, OfflineSync manager) async {
   final scope = manager.reads.scope;
   if (scope == null) return;
+  final productionOffline = context.read<ProductionOfflineProvider?>();
   await showDialog<void>(
     context: context,
-    builder: (_) => _SyncCenter(manager, scope),
+    builder: (_) => _SyncCenter(manager, scope, productionOffline),
   );
 }
 
@@ -228,9 +231,10 @@ class _OfflineSyncBannerState extends State<OfflineSyncBanner> {
 }
 
 class _SyncCenter extends StatelessWidget {
-  const _SyncCenter(this.manager, this.scope);
+  const _SyncCenter(this.manager, this.scope, this.productionOffline);
   final OfflineSync manager;
   final String scope;
+  final ProductionOfflineProvider? productionOffline;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -267,6 +271,13 @@ class _SyncCenter extends StatelessWidget {
                   Text('Last synchronized ${_stamp(context, last)}'),
                 if (manager.error case final String error) Text(error),
                 const SizedBox(height: 8),
+                if (productionOffline
+                    case final ProductionOfflineProvider provider)
+                  ProductionOfflineStatusCard(
+                    provider: provider,
+                    offline: manager.isOffline,
+                    scope: scope,
+                  ),
                 if (manager.operations.isEmpty)
                   const FeedTrackEmptyState(
                     'There are no local transactions for this account.',
