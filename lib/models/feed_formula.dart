@@ -83,6 +83,8 @@ class FeedFormulaItem {
   final String materialName;
   final int referenceKg;
   final int stockKg;
+  final int? reservedStockKg;
+  final int? availableStockKg;
   final String? unit;
   final int reorderKg;
 
@@ -96,6 +98,8 @@ class FeedFormulaItem {
     required this.materialName,
     required this.referenceKg,
     required this.stockKg,
+    required this.reservedStockKg,
+    required this.availableStockKg,
     required this.reorderKg,
     this.unit,
   });
@@ -109,12 +113,23 @@ class FeedFormulaItem {
   }
 
   factory FeedFormulaItem.fromJson(Map<String, dynamic> json) {
+    final stock = _readKg(json['current_stock']);
+    final reserved = json['reserved_stock'] == null
+        ? null
+        : _readKg(json['reserved_stock']);
+    final suppliedAvailability = json['available_stock'];
     return FeedFormulaItem._(
       id: _readInt(json['id']),
       rawMaterialId: _readInt(json['raw_material_id']),
       materialName: json['material_name']?.toString() ?? 'Raw material',
       referenceKg: _readKg(json['quantity_kg']),
-      stockKg: _readKg(json['current_stock']),
+      stockKg: stock,
+      reservedStockKg: reserved,
+      availableStockKg: suppliedAvailability != null
+          ? _readKg(suppliedAvailability, signed: true)
+          : reserved != null
+          ? stock - reserved
+          : null,
       unit: json['unit']?.toString(),
       reorderKg: _readKg(json['reorder_level']),
     );
@@ -134,13 +149,17 @@ int _readInt(Object? value) {
   return parsed;
 }
 
-int _readKg(Object? value) {
+int _readKg(Object? value, {bool signed = false}) {
   final text = value?.toString().replaceFirstMapped(
     RegExp(r'(\.\d{3})0+$'),
     (match) => match.group(1)!,
   );
-  return parseProductionKg(text ?? '') ??
-      (throw const FormatException('Invalid feed formulation quantity.'));
+  final negative = signed && text?.startsWith('-') == true;
+  final weight = parseProductionKg(negative ? text!.substring(1) : text ?? '');
+  if (weight == null) {
+    throw const FormatException('Invalid feed formulation quantity.');
+  }
+  return negative ? -weight : weight;
 }
 
 String? _readVersion(Object? value) {

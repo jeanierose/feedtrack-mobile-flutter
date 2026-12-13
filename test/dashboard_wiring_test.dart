@@ -1897,6 +1897,7 @@ void main() {
       final batches = _WritableBatches();
       final client = ApiClient();
       final revision = 'a' * 64;
+      var formulationReads = 0;
       client.dio.interceptors.clear();
       client.dio.interceptors.add(
         InterceptorsWrapper(
@@ -1915,11 +1916,12 @@ void main() {
                   'id': 3,
                   'name': 'Hog Starter',
                   'version': 2,
-                  'base_quantity': '800.000',
+                  'base_quantity': '96.000',
                   'formula_version': revision,
                 },
               ];
             } else {
+              formulationReads++;
               expect(options.path, '/feed-formulas/7');
               expect(options.queryParameters, {'formula_id': 3});
               data = {
@@ -1927,7 +1929,7 @@ void main() {
                 'feed_id': 7,
                 'name': 'Hog Starter',
                 'version': 2,
-                'base_quantity': '800.000',
+                'base_quantity': '96.000',
                 'formula_version': revision,
                 'items': [
                   {
@@ -1935,7 +1937,9 @@ void main() {
                     'raw_material_id': 19,
                     'material_name': 'Yellow Corn',
                     'quantity_kg': '96.000',
-                    'current_stock': '47.500',
+                    'current_stock': '48.500',
+                    'reserved_stock': '1.000',
+                    'available_stock': '47.500',
                     'reorder_level': '30.000',
                   },
                 ],
@@ -2002,7 +2006,7 @@ void main() {
       expect(find.text('Save Production'), findsNothing);
       await tester.tap(find.text('Approved formulation'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Hog Starter · v2 · 800.000 kg').last);
+      await tester.tap(find.text('Hog Starter · v2 · 96.000 kg').last);
       await tester.pumpAndSettle();
       await tester.enterText(quantity, '0.0001');
       await tester.ensureVisible(find.text('Save Production'));
@@ -2021,17 +2025,24 @@ void main() {
         statusCode: 422,
       );
       await tester.ensureVisible(quantity);
-      await tester.enterText(quantity, '200');
+      await tester.enterText(quantity, '24');
       await tester.pump();
       final actual = find.widgetWithText(
         TextField,
         'Actual Yellow Corn used (kg)',
       );
       expect(tester.widget<TextField>(actual).controller?.text, '24.000');
-      await tester.enterText(quantity, '400');
+      await tester.enterText(quantity, '48');
       await tester.pump();
       expect(tester.widget<TextField>(actual).controller?.text, '48.000');
+      expect(find.text('Reference batch'), findsOneWidget);
+      expect(find.text('Planned production'), findsOneWidget);
+      expect(find.text('Total formulated input'), findsOneWidget);
+      expect(find.text('Additional allowance'), findsOneWidget);
+      expect(find.text('47.500 kg'), findsOneWidget);
+      expect(find.text('-0.500 kg'), findsOneWidget);
       expect(find.text('Short 0.500 kg'), findsOneWidget);
+      expect(formulationReads, 1);
       final output = find.widgetWithText(
         TextField,
         'Actual finished feed output (kg)',
@@ -2096,7 +2107,7 @@ void main() {
       expect(batches.saved?.batchDate, DateUtils.dateOnly(yesterday));
       expect(
         batches.saved?.toJson(),
-        containsPair('target_quantity', '400.000'),
+        containsPair('target_quantity', '48.000'),
       );
       expect(
         batches.saved?.toJson(),

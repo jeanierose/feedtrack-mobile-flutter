@@ -29,6 +29,58 @@ int? scaleIngredientKg(
   return scaled <= BigInt.from(maxProductionMilliKg) ? scaled.toInt() : null;
 }
 
+/// Mirrors Laravel's largest-remainder allocation for offline batch previews.
+Map<int, int>? scaleProductionIngredients(
+  Map<int, int> referenceIngredients,
+  int referenceBatch,
+  int planned,
+) {
+  if (referenceBatch <= 0 ||
+      referenceBatch > maxProductionMilliKg ||
+      planned <= 0 ||
+      planned > maxProductionMilliKg) {
+    return null;
+  }
+  final denominator = BigInt.from(referenceBatch);
+  final target = BigInt.from(planned);
+  final remainders = <({int materialId, BigInt remainder})>[];
+  final requirements = <int, int>{};
+  var numeratorTotal = BigInt.zero;
+  var allocated = BigInt.zero;
+
+  for (final MapEntry(:key, :value) in referenceIngredients.entries) {
+    if (key <= 0 || value <= 0 || value > maxProductionMilliKg) return null;
+    final numerator = BigInt.from(value) * target;
+    final whole = numerator ~/ denominator;
+    if (whole > BigInt.from(maxProductionMilliKg)) return null;
+    requirements[key] = whole.toInt();
+    remainders.add((
+      materialId: key,
+      remainder: numerator.remainder(denominator),
+    ));
+    numeratorTotal += numerator;
+    allocated += whole;
+  }
+  final roundedTotal =
+      (numeratorTotal + (denominator ~/ BigInt.two)) ~/ denominator;
+  if (numeratorTotal < denominator * target ||
+      roundedTotal > BigInt.from(maxProductionMilliKg)) {
+    return null;
+  }
+  remainders.sort((a, b) {
+    final byRemainder = b.remainder.compareTo(a.remainder);
+    return byRemainder == 0
+        ? a.materialId.compareTo(b.materialId)
+        : byRemainder;
+  });
+  for (final allocation in remainders.take(
+    (roundedTotal - allocated).toInt(),
+  )) {
+    requirements.update(allocation.materialId, (quantity) => quantity + 1);
+  }
+  return requirements.values.contains(0) ? null : requirements;
+}
+
 String productionPercentage(int part, int total) {
   final numerator = BigInt.from(part) * BigInt.from(10000);
   final denominator = BigInt.from(total);

@@ -106,18 +106,25 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
         TextEditingController.new,
       );
 
-  int? _requiredKg(FeedFormula formula, FeedFormulaItem item, int planned) =>
-      scaleIngredientKg(item.referenceKg, formula.baseQuantityKg, planned);
+  Map<int, int>? _requirements(
+    FeedFormula formula,
+    int planned,
+  ) => scaleProductionIngredients(
+    {for (final item in formula.items) item.rawMaterialId: item.referenceKg},
+    formula.baseQuantityKg,
+    planned,
+  );
 
   void _updateSuggestedAmounts() {
     final formula = _activeFormula;
     if (formula == null) return;
     final planned = _plannedKg;
+    final requirements = planned == null
+        ? null
+        : _requirements(formula, planned);
     for (final item in formula.items) {
       if (_editedIngredients.contains(item.rawMaterialId)) continue;
-      final required = planned == null
-          ? null
-          : _requiredKg(formula, item, planned);
+      final required = requirements?[item.rawMaterialId];
       _ingredientController(item).text = required == null
           ? ''
           : formatProductionKg(required);
@@ -500,10 +507,9 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
     if (planned == null) {
       return 'Enter a positive planned quantity with up to three decimal places.';
     }
-    if (formula.items.any(
-      (item) => _requiredKg(formula, item, planned) == null,
-    )) {
-      return 'Reduce the planned quantity to keep ingredient requirements within the supported range.';
+    final requirements = _requirements(formula, planned);
+    if (requirements == null) {
+      return 'Use a valid formulation and a planned amount that gives every ingredient a positive quantity within the supported range.';
     }
     if (actuals.values.any((quantity) => quantity == null)) {
       return 'Enter actual use for every ingredient with up to three decimal places.';
@@ -519,14 +525,20 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
     if (output == null) {
       return 'Enter measured finished feed output, including zero for a failed batch.';
     }
+    final formulatedInput = requirements.values.fold<int>(
+      0,
+      (sum, weight) => sum + weight,
+    );
+    if (output > formulatedInput) {
+      return 'Finished output exceeds the formulated input of ${formatProductionKg(formulatedInput)} kg.';
+    }
     if (recoverable == null) {
       return 'Enter recoverable residue with up to three decimal places.';
     }
     if (output + recoverable > input) {
       return 'Finished output and recoverable residue exceed the materials used.';
     }
-    if (_hasDeviation(formula, planned, actuals) &&
-        _remarks.text.trim().isEmpty) {
+    if (_hasDeviation(requirements, actuals) && _remarks.text.trim().isEmpty) {
       return 'Explain any changes from the required ingredient quantities.';
     }
     final loss = input - output - recoverable;
@@ -543,27 +555,25 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
     return null;
   }
 
-  bool _hasDeviation(
-    FeedFormula formula,
-    int planned,
-    Map<int, int?> actuals,
-  ) => formula.items.any((item) {
-    final actual = actuals[item.rawMaterialId];
-    return actual != null && actual != _requiredKg(formula, item, planned);
-  });
+  bool _hasDeviation(Map<int, int> requirements, Map<int, int?> actuals) =>
+      requirements.entries.any((requirement) {
+        final actual = actuals[requirement.key];
+        return actual != null && actual != requirement.value;
+      });
 
   Widget _measuredFields(FeedFormula formula) {
+    final offline = context.watch<OfflineSync?>()?.reads.offline == true;
     final planned = _plannedKg;
     final requirements = planned == null
         ? null
-        : {
-            for (final item in formula.items)
-              item.rawMaterialId: _requiredKg(formula, item, planned),
-          };
-    final requiredTotal =
-        requirements == null || requirements.values.contains(null)
+        : _requirements(formula, planned);
+    final requiredTotal = requirements?.values.fold<int>(
+      0,
+      (sum, value) => sum + value,
+    );
+    final allowance = planned == null || requiredTotal == null
         ? null
-        : requirements.values.fold<int>(0, (sum, value) => sum + value!);
+        : requiredTotal - planned;
     final expectedLossRate = formula.expectedLossPercent;
     final expectedRate = parseProductionKg(expectedLossRate ?? '');
     final expectedLoss = requiredTotal == null || expectedRate == null
@@ -591,15 +601,26 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(formula.name ?? 'Formulation', style: style),
-              Text(
-                [
-                  if (formula.versionNumber case final version?)
-                    'Version $version',
-                  '${formatProductionKg(formula.baseQuantityKg)} kg reference batch',
-                ].join(' · '),
+              if (formula.versionNumber case final version?)
+                Text('Version $version'),
+              if (offline)
+                const Text(
+                  'Offline. Formulation and stock data may be out of date.',
+                ),
+              FeedTrackAmountRow(
+                'Reference batch',
+                _displayKg(formula.baseQuantityKg),
               ),
               if (planned != null) ...[
-                FeedTrackAmountRow('Total required', _displayKg(requiredTotal)),
+                FeedTrackAmountRow('Planned production', _displayKg(planned)),
+                FeedTrackAmountRow(
+                  'Total formulated input',
+                  _displayKg(requiredTotal),
+                ),
+                FeedTrackAmountRow(
+                  'Additional allowance',
+                  _displayKg(allowance),
+                ),
                 FeedTrackAmountRow(
                   'Expected loss rate',
                   expectedLossRate == null
@@ -639,7 +660,7 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
             'Record where the residue is held in the loss and residue remarks.',
             style: Theme.of(context).textTheme.bodySmall,
           ),
-        if (planned != null && _hasDeviation(formula, planned, actuals)) ...[
+        if (requirements != null && _hasDeviation(requirements, actuals)) ...[
           const SizedBox(height: 10),
           _remarksField(_remarks, 'Ingredient deviation remarks'),
         ],
@@ -737,8 +758,15 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
       value == null ? '—' : '${formatProductionKg(value)} kg';
 
   Widget _ingredientFields(FeedFormulaItem item, int? required, int? actual) {
-    final remaining = required == null ? null : item.stockKg - required;
-    final actualRemaining = actual == null ? null : item.stockKg - actual;
+    final available = item.reservedStockKg == null
+        ? null
+        : item.availableStockKg;
+    final remaining = required == null || available == null
+        ? null
+        : available - required;
+    final actualRemaining = actual == null || available == null
+        ? null
+        : available - actual;
     final badge = remaining == null
         ? null
         : switch (remaining) {
@@ -762,7 +790,14 @@ class _ProductionEntryFormState extends State<ProductionEntryForm> {
       children: [
         const Divider(height: 24),
         Text(item.materialName, style: Theme.of(context).textTheme.titleSmall),
-        FeedTrackAmountRow('Available stock', _displayKg(item.stockKg)),
+        FeedTrackAmountRow(
+          'Available stock',
+          available == null ? 'Unverified' : _displayKg(available),
+        ),
+        if (available == null) ...[
+          FeedTrackAmountRow('Physical stock', _displayKg(item.stockKg)),
+          const Text('Refresh the formulation to check reservations.'),
+        ],
         FeedTrackAmountRow('Required', _displayKg(required)),
         FeedTrackAmountRow(
           'Remaining after planned use',
