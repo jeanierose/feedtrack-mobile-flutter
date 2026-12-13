@@ -23,6 +23,7 @@ import '../../providers/auth_provider.dart';
 import '../../providers/dashboard_provider.dart';
 import '../../providers/feed_provider.dart';
 import '../../providers/inventory_provider.dart';
+import '../../providers/mobile_production_provider.dart';
 import '../../providers/order_provider.dart';
 import '../../providers/production_batch_provider.dart';
 import '../../providers/production_offline_provider.dart';
@@ -32,6 +33,7 @@ import '../orders/order_details.dart';
 import 'inventory_preview.dart';
 import 'production_batch_history.dart';
 import 'production_entry_form.dart';
+import 'production_lifecycle_workspace.dart';
 
 enum _AnimalCategory {
   chicken('Chicken', FeedAssets.chickenAnimal, FeedAssets.chickenSack),
@@ -111,6 +113,14 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
       _deliveriesOnly = deliveriesOnly;
     });
     switch (index) {
+      case 1:
+        final production = context.read<MobileProductionProvider?>();
+
+        if (production != null &&
+            production.isAvailable &&
+            !production.loading) {
+          unawaited(production.refresh());
+        }
       case 0 || 4:
         final dashboard = context.read<DashboardProvider>();
         if (dashboard.productionStatus == LoadStatus.initial ||
@@ -485,6 +495,8 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        const ProductionLifecycleWorkspace(),
+
         Align(
           alignment: Alignment.centerLeft,
           child: DecoratedBox(
@@ -505,14 +517,18 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
             ),
           ),
         ),
+
         const SizedBox(height: 8),
+
         for (final category in _AnimalCategory.values)
           _FeedNavigationRow(
             title: category.label,
             asset: category.animal,
             onTap: () => _openFeedCategory(category),
           ),
+
         const SizedBox(height: 12),
+
         const ProductionBatchPreview(),
       ],
     );

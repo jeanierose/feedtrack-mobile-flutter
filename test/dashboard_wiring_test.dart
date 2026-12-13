@@ -24,6 +24,7 @@ import 'package:feedtrack_fluttermobile/providers/auth_provider.dart';
 import 'package:feedtrack_fluttermobile/providers/dashboard_provider.dart';
 import 'package:feedtrack_fluttermobile/providers/feed_provider.dart';
 import 'package:feedtrack_fluttermobile/providers/inventory_provider.dart';
+import 'package:feedtrack_fluttermobile/providers/mobile_production_provider.dart';
 import 'package:feedtrack_fluttermobile/providers/order_provider.dart';
 import 'package:feedtrack_fluttermobile/providers/production_batch_provider.dart';
 import 'package:feedtrack_fluttermobile/providers/production_offline_provider.dart';
@@ -43,6 +44,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'mobile_production_lifecycle_test.dart' show LifecycleFixture;
 import 'production_formulation_cache_test.dart'
     show
         FixtureProductionApi,
@@ -1230,6 +1232,66 @@ void main() {
     expect(find.text('Sale Saved'), findsOneWidget);
   });
 
+  testWidgets(
+    'the Production tab refreshes lifecycle records and preserves legacy navigation',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final fixture = LifecycleFixture(MemoryOfflineStorage());
+      await fixture.cacheRecipe();
+      final production = MobileProductionProvider(lifecycle: fixture.service);
+      addTearDown(production.dispose);
+      await production.select(productionStaff);
+      await tester.pumpWidget(
+        ChangeNotifierProvider<MobileProductionProvider>.value(
+          value: production,
+          child: _wrapWithProviders(
+            child: const ProductionDashboardScreen(),
+            feedProvider: _loadedFeedProvider(),
+            inventoryProvider: _loadedInventoryProvider(),
+            orderProvider: _loadedOrderProvider(),
+            dashboardProvider: _loadedDashboardProvider(),
+            batches: _SavedBatches(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Production Lifecycle'), findsOneWidget);
+      expect(find.text('No local production batches yet.'), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.home_outlined));
+      await tester.pumpAndSettle();
+      await fixture.service.createProduction(fixture.request());
+      final productionTab = find.descendant(
+        of: find.byType(BottomNavigationBar),
+        matching: find.text('Production'),
+      );
+      await tester.tap(productionTab);
+      await tester.pumpAndSettle();
+      expect(find.text('Starter Feed'), findsOneWidget);
+      expect(find.text('500.000 kg'), findsOneWidget);
+      for (final label in ['Feed Category', 'Chicken', 'Pig', 'Cow & Goats']) {
+        expect(find.text(label), findsOneWidget);
+      }
+      final pig = find.text('Pig');
+      await tester.ensureVisible(pig);
+      await tester.tap(pig);
+      await tester.pumpAndSettle();
+      expect(find.text('Pig Feeds'), findsOneWidget);
+      expect(find.text('Hog Starter'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('Batch History'), findsOneWidget);
+      expect(find.textContaining('BATCH-3'), findsOneWidget);
+      final history = find.text('View More...');
+      await tester.ensureVisible(history);
+      await tester.tap(history);
+      await tester.pumpAndSettle();
+      expect(find.text('Production Batch History'), findsOneWidget);
+      expect(find.text('75.00 kg'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('Production Home offers a working offline data refresh', (
     tester,
   ) async {
@@ -1238,7 +1300,9 @@ void main() {
     ApiClient.offlineReads = reads;
     final client = ApiClient(storageService: FixtureProductionSession());
     final server = FixtureProductionApi();
-    client.dio.httpClientAdapter = server;
+    client.dio
+      ..httpClientAdapter = server
+      ..transformer = SyncTransformer();
     final offline = ProductionOfflineProvider(
       prefetch: ProductionPrefetchService(apiClient: client, reads: reads),
       authorize: (_) async => token,
@@ -1283,7 +1347,7 @@ void main() {
         }
       });
       refresh.onPressed!();
-      await complete.future.timeout(const Duration(seconds: 5));
+      await complete.future;
     });
     await tester.pumpAndSettle();
     expect(server.requested, isNotEmpty, reason: offline.state?.failure);

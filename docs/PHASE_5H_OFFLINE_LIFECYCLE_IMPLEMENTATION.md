@@ -156,3 +156,54 @@ The desktop migration test runs the app's schema callbacks and executes their DD
 ### Continuation point
 
 **Phase 5H.5.1, Mobile Production Lifecycle Workspace.** Use the local lifecycle service and its recovery diagnostics for the production workspace. Provisional inventory and Laravel synchronization follow in their respective phases.
+
+### Final Phase 5H.4 regression verification
+
+Manual verification completed on December 13, 2026.
+
+- Full Flutter regression suite: 236 tests passed.
+- Failed tests: 0.
+- Test duration: approximately 8 minutes.
+- Git diff check: passed.
+- Flutter Web build: passed.
+- Web compilation duration: 238.9 seconds.
+- The existing checkout tap warning remains non-failing.
+- Physical Android SQLite migration and restart checks remain pending.
+
+Phase 5H.4 implementation and automated verification are complete.
+
+## Phase 5H.5.1A manual provider implementation
+
+The manual changes added `lib/providers/mobile_production_provider.dart` and registered it in the existing `lib/offline/offline_runtime.dart` provider tree. It reads the existing lifecycle journal through `MobileProductionLifecycleService` and `MobileProductionStore`. It exposes account-scoped batches, status filters, counts, loading state, controlled errors, and recovery diagnostics. Account changes and superseded reads invalidate older results.
+
+## Phase 5H.5.1B manual provider verification
+
+The manual changes added `test/mobile_production_provider_test.dart`. The recorded manual runs passed 12 initial provider tests, four asynchronous provider tests, and 30 tests in the combined provider and lifecycle run. They covered journal recovery, status filters, logout and account switching, loading and failure recovery, overlapping refreshes, and disposal during a read. The expected full-suite count at that checkpoint was 252. Those targeted runs did not establish a new full-suite result.
+
+## Phase 5H.5.1C.1 manual workspace implementation
+
+The manual changes added `lib/screens/production/production_lifecycle_workspace.dart` and attached it to the existing Production tab in `lib/screens/production/production_dashboard.dart`. Opening that tab refreshes the local journal. The workspace displays lifecycle metrics, status filters, local and server confirmation states, quantities, and recovery notices. The user's manual check confirmed the Production tab, workspace, four metric cards, filters, refresh, empty state, feed categories, legacy history, mobile-width layout, and terminal output. This workspace uses the existing local journal and read-only provider.
+
+## Phase 5H.5.1C.2 workspace widget verification
+
+| Path | Change |
+| --- | --- |
+| `test/production_lifecycle_workspace_test.dart` | Added 25 widget tests that create records through the local lifecycle service and render the real provider. |
+| `test/dashboard_wiring_test.dart` | Added Production tab integration coverage for journal refresh, feed category navigation, and the legacy history screen. The existing offline-data refresh test now waits for its fixture's terminal state and uses a synchronous JSON transformer. Its readiness assertions are retained. |
+| `lib/screens/production/production_lifecycle_workspace.dart` | Gave the recovery details tile a transparent Material surface so its tap feedback paints above the notice background and Flutter renders damaged-record notices without an assertion. |
+| `docs/PHASE_5H_OFFLINE_LIFECYCLE_IMPLEMENTATION.md` | Recorded the manual checkpoints, widget results, and continuation point. |
+
+The widget cases cover all five lifecycle states, metrics and filters, refresh and delayed reads, failure and retry, previously loaded records after failure, recovery details, local completion and server confirmation, unconfirmed operation counts, and account switching. Layout checks cover 320, 360, and 390 px plus 2× accessibility text at 320 px. The workspace continues to read the existing account-scoped journal through the existing provider. It introduces no mutation controls, API contract changes, or database migrations.
+
+| Command | Result |
+| --- | --- |
+| `dart format` on the three Dart files above | Passed. |
+| `flutter --no-version-check test --no-pub --reporter expanded --concurrency=2 test/production_lifecycle_workspace_test.dart test/mobile_production_provider_test.dart test/mobile_production_lifecycle_test.dart test/dashboard_wiring_test.dart` | 94 targeted tests passed. The initial workspace run exposed the recovery tile assertion and a tooltip finder cast, both corrected before this passing run. |
+| `flutter --no-version-check analyze --no-pub lib/screens/production/production_lifecycle_workspace.dart test/production_lifecycle_workspace_test.dart test/dashboard_wiring_test.dart` | Passed with no issues. |
+| `git diff --check` | Passed. |
+
+The existing checkout tap warning remains non-failing. The full Flutter suite, physical Android SQLite upgrade and restart, live Chrome refresh and offline recovery, and isolated MySQL concurrency checks remain pending at this checkpoint. The earlier manual verification of the workspace remains the recorded live check.
+
+### Next implementation checkpoint
+
+**Phase 5H.5.2, Create Production Batch form.** Extend the existing provider and use a stable creation intent and verified formulations. Keep lifecycle submission behind the development/test gate until provisional inventory and ordered synchronization safeguards are verified.

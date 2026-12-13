@@ -8,6 +8,7 @@ import '../api/api_client.dart';
 import '../api/api_exception.dart';
 import '../models/user.dart';
 import '../providers/auth_provider.dart';
+import '../providers/mobile_production_provider.dart';
 import '../providers/production_offline_provider.dart';
 import '../services/api_health_service.dart';
 import '../services/auth_service.dart';
@@ -44,6 +45,7 @@ class _OfflineRuntimeState extends State<OfflineRuntime>
   late final ProductionPrefetchService _productionPrefetch;
   late final ProductionOfflineProvider _productionOffline;
   late final MobileProductionLifecycleService _productionLifecycle;
+  late final MobileProductionProvider _mobileProduction;
 
   late final StreamSubscription<List<ConnectivityResult>> _connectivity;
 
@@ -64,6 +66,9 @@ class _OfflineRuntimeState extends State<OfflineRuntime>
     final reads = OfflineReads(OfflineStore.platform());
     _productionLifecycle = MobileProductionLifecycleService(
       store: MobileProductionStore(reads: reads, currentUser: () => _auth.user),
+    );
+    _mobileProduction = MobileProductionProvider(
+      lifecycle: _productionLifecycle,
     );
 
     _productionPrefetch = ProductionPrefetchService(
@@ -175,18 +180,28 @@ class _OfflineRuntimeState extends State<OfflineRuntime>
 
   void _accountChanged() {
     final owner = _auth.user;
+
     final scope = owner?.isApproved == true && owner?.isMobileRole == true
         ? OfflineReads.scopeFor(owner!)
         : null;
-    if (scope == _sync.reads.scope) return;
+
+    if (scope == _sync.reads.scope) {
+      return;
+    }
+
     final selection = _sync.select(owner);
+
     final restoration = _productionOffline.select(owner);
+
+    final productionSelection = _mobileProduction.select(owner);
+
     unawaited(
-      Future.wait([selection, restoration]).then((_) async {
-        if (owner != null && mounted && _auth.user == owner) {
-          await _sync.check();
-        }
-      }),
+      Future.wait([selection, restoration, productionSelection])
+          .then((_) async {
+            if (owner != null && mounted && _auth.user == owner) {
+              await _sync.check();
+            }
+          }),
     );
   }
 
@@ -213,6 +228,7 @@ class _OfflineRuntimeState extends State<OfflineRuntime>
 
     ApiClient.sessionExpired = null;
 
+    _mobileProduction.dispose();
     _productionOffline.dispose();
     _sync.dispose();
 
@@ -232,6 +248,9 @@ class _OfflineRuntimeState extends State<OfflineRuntime>
       ChangeNotifierProvider<OfflineSync>.value(value: _sync),
       ChangeNotifierProvider<ProductionOfflineProvider>.value(
         value: _productionOffline,
+      ),
+      ChangeNotifierProvider<MobileProductionProvider>.value(
+        value: _mobileProduction,
       ),
     ],
 
