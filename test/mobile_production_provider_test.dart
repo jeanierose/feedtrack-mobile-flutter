@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:feedtrack_fluttermobile/models/mobile_production_status.dart';
+import 'package:feedtrack_fluttermobile/models/production_lifecycle_capabilities.dart';
 import 'package:feedtrack_fluttermobile/models/user.dart';
 import 'package:feedtrack_fluttermobile/offline/mobile_production_store.dart';
 import 'package:feedtrack_fluttermobile/offline/offline_store.dart';
@@ -8,11 +9,21 @@ import 'package:feedtrack_fluttermobile/providers/mobile_production_provider.dar
 import 'package:flutter_test/flutter_test.dart';
 
 import 'mobile_production_lifecycle_test.dart'
-    show LifecycleFixture, InterruptibleStorage, otherStaff;
+    show LifecycleFixture, InterruptibleStorage, journalTable, otherStaff;
 
 import 'mobile_production_models_test.dart' show lifecycleUuid;
 
 import 'production_formulation_cache_test.dart' show productionStaff;
+
+const fixtureCreation = ProductionLifecycleCapabilities(
+  localMutationEnabled: true,
+  provisionalInventoryEnabled: true,
+  synchronizationEnabled: true,
+);
+
+Matcher recordingError(String code) => throwsA(
+  isA<MobileProductionException>().having((value) => value.code, 'code', code),
+);
 
 class ProviderTestStorage extends InterruptibleStorage {
   bool failJournalReads = false;
@@ -65,6 +76,341 @@ void main() {
 
   tearDown(() {
     provider.dispose();
+  });
+
+  test(
+    'Finish blocks overlapping writes and recovers its original operation',
+    () async {
+      final created = await fixture.service.createProduction(fixture.request());
+      final id = created.clientBatchUuid;
+      await fixture.service.startProduction(id);
+      final enabled = MobileProductionProvider(
+        lifecycle: fixture.service,
+        capabilities: fixtureCreation,
+      );
+      addTearDown(enabled.dispose);
+      await enabled.select(productionStaff);
+      final began = Completer<void>();
+      final release = Completer<void>();
+      storage.beforeJournalWrite = () async {
+        began.complete();
+        await release.future;
+      };
+      storage.afterJournalWrite = () async =>
+          throw StateError('Lost acknowledgment');
+      final recording = enabled.finishProduction(id);
+      final failure = expectLater(
+        recording,
+        recordingError('recording_unconfirmed'),
+      );
+      await began.future;
+      try {
+        expect(enabled.findBatch(id)?.isInProgress, isTrue);
+        await expectLater(
+          enabled.finishProduction(id),
+          recordingError('recording_in_progress'),
+        );
+      } finally {
+        release.complete();
+      }
+      await failure;
+      final journal = await fixture.store.operationsForBatch(id);
+      expect(journal, hasLength(3));
+      expect(journal.last.immutablePayload, isEmpty);
+      await expectLater(
+        enabled.finishProduction(id),
+        recordingError('recording_unconfirmed'),
+      );
+      await enabled.refresh();
+      expect(enabled.findBatch(id)?.isAwaitingResults, isTrue);
+      expect(
+        (await fixture.store.operationsForBatch(id)).last.operationUuid,
+        journal.last.operationUuid,
+      );
+      final inventory = await fixture.reads.store.snapshot(
+        fixture.scope,
+        fixture.key('/inventory'),
+      );
+      expect(inventory?.data, {'data': []});
+    },
+  );
+
+  Future<String> awaitingId() async {
+    final created = await fixture.service.createProduction(fixture.request());
+    final id = created.clientBatchUuid;
+    await fixture.service.startProduction(id);
+    await fixture.service.finishProduction(id);
+    return id;
+  }
+
+  for (final dispose in [false, true]) {
+    test(
+      'completion cannot publish after ${dispose ? 'disposal' : 'account switching'}',
+      () async {
+        final id = await awaitingId();
+        final enabled = MobileProductionProvider(
+          lifecycle: fixture.service,
+          capabilities: fixtureCreation,
+        );
+        var disposed = false;
+        addTearDown(() {
+          if (!disposed) enabled.dispose();
+        });
+        await enabled.select(productionStaff);
+        var notifications = 0;
+        enabled.addListener(() => notifications++);
+        final began = Completer<void>();
+        final release = Completer<void>();
+        storage.beforeJournalWrite = () async {
+          began.complete();
+          await release.future;
+        };
+        final pending = enabled.completeProduction(
+          clientBatchUuid: id,
+          actualOutputGrams: 490125,
+        );
+        final failed = expectLater(pending, recordingError('account_changed'));
+        await began.future;
+        final int beforeOldResult;
+        try {
+          await expectLater(
+            enabled.completeProduction(
+              clientBatchUuid: id,
+              actualOutputGrams: 0,
+            ),
+            recordingError('recording_in_progress'),
+          );
+          if (dispose) {
+            enabled.dispose();
+            disposed = true;
+          } else {
+            fixture.select(otherStaff);
+            await enabled.select(otherStaff);
+            expect(enabled.operationsForBatch(id), isEmpty);
+          }
+          beforeOldResult = notifications;
+        } finally {
+          release.complete();
+        }
+        await failed;
+        expect(notifications, beforeOldResult);
+        expect(enabled.findBatch(id), isNull);
+        fixture.select(productionStaff);
+        final journal = await fixture.store.operationsForBatch(id);
+        expect(journal, hasLength(4));
+        expect(journal.last.immutablePayload['actual_output_kg'], '490.125');
+      },
+    );
+  }
+
+  test(
+    'damaged unscoped evidence prevents clearing an uncertain completion',
+    () async {
+      final id = await awaitingId();
+      final enabled = MobileProductionProvider(
+        lifecycle: fixture.service,
+        capabilities: fixtureCreation,
+      );
+      addTearDown(enabled.dispose);
+      await enabled.select(productionStaff);
+      storage.failWrites = true;
+      await expectLater(
+        enabled.completeProduction(clientBatchUuid: id, actualOutputGrams: 0),
+        recordingError('recording_unconfirmed'),
+      );
+      storage.failWrites = false;
+      final damaged = (journalTable, fixture.scope, 'damaged-record');
+      storage.rows[damaged] = {'version': 99};
+      await enabled.refresh();
+      expect(enabled.findBatch(id)?.isAwaitingResults, isTrue);
+      expect(enabled.hasUnconfirmedBatch(id), isTrue);
+      await expectLater(
+        enabled.completeProduction(clientBatchUuid: id, actualOutputGrams: 0),
+        recordingError('recording_unconfirmed'),
+      );
+      storage.rows.remove(damaged);
+      await enabled.refresh();
+      expect(enabled.hasUnconfirmedBatch(id), isFalse);
+      final completed = await enabled.completeProduction(
+        clientBatchUuid: id,
+        actualOutputGrams: 0,
+      );
+      expect(completed.actualOutputGrams, 0);
+      expect(await fixture.store.operationsForBatch(id), hasLength(4));
+    },
+  );
+
+  group('creation rollout and recovery', () {
+    Future<MobileProductionProvider> enabled({bool dispose = true}) async {
+      final value = MobileProductionProvider(
+        lifecycle: fixture.service,
+        capabilities: fixtureCreation,
+      );
+      if (dispose) addTearDown(value.dispose);
+      await value.select(productionStaff);
+      return value;
+    }
+
+    test(
+      'default and incomplete capabilities refuse direct production creation',
+      () async {
+        await provider.select(productionStaff);
+        final partial = MobileProductionProvider(
+          lifecycle: fixture.service,
+          capabilities: const ProductionLifecycleCapabilities(
+            localMutationEnabled: true,
+            provisionalInventoryEnabled: true,
+          ),
+        );
+        addTearDown(partial.dispose);
+        await partial.select(productionStaff);
+        final request = fixture.request();
+        for (final selected in [provider, partial]) {
+          expect(selected.canCreateProduction, isFalse);
+          await expectLater(
+            selected.createProduction(request),
+            recordingError('lifecycle_creation_disabled'),
+          );
+        }
+        expect(await fixture.store.allOperations(), isEmpty);
+      },
+    );
+
+    test('fixture creation refreshes the actual journal and retains the active filter', () async {
+      final selected = await enabled();
+      selected.selectStatus(MobileProductionStatus.completed);
+      final request = fixture.request();
+      final result = await selected.createProduction(request);
+      expect(result.isPending, isTrue);
+      expect(result.clientBatchUuid, request.intent.clientBatchUuid);
+      expect(
+        selected.pendingBatches.single.toJson(),
+        (await fixture.store.batch(result.clientBatchUuid))!.toJson(),
+      );
+      expect(selected.filteredBatches, isEmpty);
+      expect(selected.selectedStatus, MobileProductionStatus.completed);
+      expect(selected.isRecording, isFalse);
+    });
+
+    test(
+      'overlapping taps and concurrent refresh keep one recorded operation',
+      () async {
+        final selected = await enabled();
+        final began = Completer<void>();
+        final release = Completer<void>();
+        storage.beforeJournalWrite = () async {
+          began.complete();
+          await release.future;
+        };
+        final request = fixture.request();
+        final pending = selected.createProduction(request);
+        await began.future;
+        await selected.refresh();
+        expect(selected.isRecording, isTrue);
+        await expectLater(
+          selected.createProduction(request),
+          recordingError('recording_in_progress'),
+        );
+        release.complete();
+        await pending;
+        expect(await fixture.store.allOperations(), hasLength(1));
+      },
+    );
+
+    test('an interrupted acknowledgment recovers the persisted intent without rewriting', () async {
+      final selected = await enabled();
+      final request = fixture.request();
+      storage.afterJournalWrite = () async =>
+          throw StateError('Simulated interrupted acknowledgment');
+      await expectLater(
+        selected.createProduction(request),
+        recordingError('recording_unconfirmed'),
+      );
+      expect(selected.mutationErrorCode, 'recording_unconfirmed');
+      expect(identical(selected.unconfirmedCreation, request), isTrue);
+      expect(selected.canCreateProduction, isFalse);
+      await expectLater(
+        selected.retryUnconfirmedCreation(),
+        recordingError('recording_unconfirmed'),
+      );
+      final recovered = await selected.recoverCreation();
+      expect(recovered?.clientBatchUuid, request.intent.clientBatchUuid);
+      expect(
+        (await fixture.store.allOperations()).single.operationUuid,
+        request.intent.operationUuid,
+      );
+      expect(selected.unconfirmedCreation, isNull);
+    });
+
+    test('a write that never landed can retry the exact request after journal recovery', () async {
+      final selected = await enabled();
+      final request = fixture.request();
+      storage.failWrites = true;
+      await expectLater(
+        selected.createProduction(request),
+        recordingError('recording_unconfirmed'),
+      );
+      expect(await selected.recoverCreation(), isNull);
+      expect(selected.canRetryUnconfirmed, isTrue);
+      storage.failWrites = false;
+      final batch = await selected.retryUnconfirmedCreation();
+      expect(batch.clientBatchUuid, request.intent.clientBatchUuid);
+      expect(
+        (await fixture.store.allOperations()).single.operationUuid,
+        request.intent.operationUuid,
+      );
+    });
+
+    test(
+      'insufficient cached stock refuses recording at the application boundary',
+      () async {
+        final selected = await enabled();
+        await expectLater(
+          selected.createProduction(fixture.request(grams: 2000000)),
+          recordingError('insufficient_stock'),
+        );
+        expect(selected.mutationErrorCode, 'insufficient_stock');
+        expect(await fixture.store.allOperations(), isEmpty);
+      },
+    );
+
+    for (final dispose in [false, true]) {
+      test(
+        'a late write cannot publish after ${dispose ? 'provider disposal' : 'account switching'}',
+        () async {
+          final selected = await enabled(dispose: !dispose);
+          final began = Completer<void>();
+          final release = Completer<void>();
+          storage.beforeJournalWrite = () async {
+            began.complete();
+            await release.future;
+          };
+          final request = fixture.request();
+          final pending = expectLater(
+            selected.createProduction(request),
+            recordingError('account_changed'),
+          );
+          await began.future;
+          if (dispose) {
+            selected.dispose();
+          } else {
+            fixture.select(otherStaff);
+            await selected.select(otherStaff);
+          }
+          release.complete();
+          await pending;
+          expect(selected.batches, isEmpty);
+          expect(selected.mutationErrorCode, isNull);
+          expect(selected.isRecording, isFalse);
+          fixture.select(productionStaff);
+          expect(
+            (await fixture.store.batch(request.intent.clientBatchUuid))
+                ?.isPending,
+            isTrue,
+          );
+        },
+      );
+    }
   });
 
   test('approved production staff can load an empty journal', () async {

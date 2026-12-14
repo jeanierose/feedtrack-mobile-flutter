@@ -105,7 +105,7 @@ class MobileProductionBatch {
   }
 
   static const serializationVersion = 1;
-  static const sackWeightGrams = 50000;
+  static const sackWeightGrams = ProductionOutput.sackWeightGrams;
 
   final String clientBatchUuid;
   final String accountScope;
@@ -160,16 +160,16 @@ class MobileProductionBatch {
       syncStatus == MobileProductionSyncStatus.requiresReview;
   int get nextLocalSequence => lastLocalSequence + 1;
   int get nextServerSequence => lastServerAppliedSequence + 1;
-  int? get fullSacks =>
-      actualOutputGrams == null ? null : actualOutputGrams! ~/ sackWeightGrams;
-  int? get remainingOutputGrams =>
-      actualOutputGrams == null ? null : actualOutputGrams! % sackWeightGrams;
-  double? get yieldPercent => actualOutputGrams == null
+  ProductionOutput? get output => actualOutputGrams == null
       ? null
-      : actualOutputGrams! * 100 / formulatedInputGrams;
-  int? get productionDifferenceGrams => actualOutputGrams == null
-      ? null
-      : formulatedInputGrams - actualOutputGrams!;
+      : ProductionOutput(
+          actualGrams: actualOutputGrams!,
+          formulatedGrams: formulatedInputGrams,
+        );
+  int? get fullSacks => output?.fullSacks;
+  int? get remainingOutputGrams => output?.remainingGrams;
+  double? get yieldPercent => output?.yieldPercent;
+  int? get productionDifferenceGrams => output?.differenceGrams;
   int? get productionDifference => productionDifferenceGrams;
 
   static int _sequenceFor(MobileProductionStatus status) => switch (status) {

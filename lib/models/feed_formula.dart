@@ -95,6 +95,20 @@ class FeedFormulaItem {
   double get currentStock => stockKg / 1000;
   double get reorderLevel => reorderKg / 1000;
 
+  int? get verifiedProductionAvailableKg {
+    final reserved = reservedStockKg;
+    final available = availableStockKg;
+    final stockUnit = unit?.trim().toLowerCase();
+    if (reserved == null ||
+        available == null ||
+        available != stockKg - reserved ||
+        (stockUnit != null &&
+            !const {'kg', 'kilogram', 'kilograms'}.contains(stockUnit))) {
+      return null;
+    }
+    return available;
+  }
+
   const FeedFormulaItem._({
     required this.id,
     required this.rawMaterialId,

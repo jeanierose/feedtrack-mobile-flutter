@@ -1258,6 +1258,26 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Production Lifecycle'), findsOneWidget);
       expect(find.text('No local production batches yet.'), findsOneWidget);
+      final create = find.widgetWithText(
+        OutlinedButton,
+        'Create Production Batch',
+      );
+      await tester.ensureVisible(create);
+      await tester.tap(create);
+      await tester.pumpAndSettle();
+      expect(
+        find.widgetWithText(AppBar, 'Create Production Batch'),
+        findsOneWidget,
+      );
+      final record = find.widgetWithText(
+        FilledButton,
+        'Create Production Batch',
+      );
+      await tester.ensureVisible(record);
+      expect(tester.widget<FilledButton>(record).onPressed, isNull);
+      expect(production.totalCount, 0);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
       await tester.tap(find.byIcon(Icons.home_outlined));
       await tester.pumpAndSettle();
       await fixture.service.createProduction(fixture.request());

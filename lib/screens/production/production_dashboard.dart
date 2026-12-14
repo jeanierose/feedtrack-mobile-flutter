@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../../app/feed_assets.dart';
 import '../../app/dashboard_page_chrome.dart';
 import '../../app/dashboard_refresh.dart';
 import '../../app/feedtrack_ui.dart';
@@ -33,31 +32,9 @@ import '../orders/order_details.dart';
 import 'inventory_preview.dart';
 import 'production_batch_history.dart';
 import 'production_entry_form.dart';
+import 'production_feed_category.dart';
 import 'production_lifecycle_workspace.dart';
-
-enum _AnimalCategory {
-  chicken('Chicken', FeedAssets.chickenAnimal, FeedAssets.chickenSack),
-  pig('Pig', FeedAssets.swineAnimal, FeedAssets.swineSack),
-  cowGoats(
-    'Cow & Goats',
-    FeedAssets.cowsAndGoatsAnimal,
-    FeedAssets.cowsAndGoatsSack,
-  );
-
-  const _AnimalCategory(this.label, this.animal, this.feed);
-  final String label;
-  final String animal;
-  final String feed;
-
-  bool includes(FeedProduct product) {
-    final name = product.category?.toLowerCase() ?? '';
-    return switch (this) {
-      chicken => RegExp(r'chicken|poultry').hasMatch(name),
-      pig => RegExp(r'pig|hog|swine').hasMatch(name),
-      cowGoats => RegExp(r'cow|goat|cattle|ruminant').hasMatch(name),
-    };
-  }
-}
+import 'widgets/production_allocation_status.dart';
 
 class ProductionDashboardScreen extends StatefulWidget {
   const ProductionDashboardScreen({super.key});
@@ -166,6 +143,7 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
   Future<void> _syncNow(OfflineSync manager) async {
     final scope = manager.reads.scope;
     if (_syncingHome || scope == null) return;
+    final generation = manager.reads.generation;
     setState(() => _syncingHome = true);
     final previouslySynced = {
       for (final op in manager.operations)
@@ -175,16 +153,26 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
     try {
       await manager.check(resetProbeFailures: true);
       final operations = manager.operations;
-      if (operations.any((op) => op.status == OfflineStatus.requiresReview)) {
+      final lifecycle = manager.lifecycle;
+      if ((lifecycle?.review ?? 0) > 0 ||
+          (lifecycle?.recoveryIssues ?? 0) > 0 ||
+          operations.any((op) => op.status == OfflineStatus.requiresReview)) {
         message = 'Requires review. Open Sync Center for details.';
       } else if (manager.error != null ||
+          lifecycle?.error != null ||
+          (lifecycle?.failed ?? 0) > 0 ||
           operations.any((op) => op.status == OfflineStatus.failed)) {
         message = 'Sync failed. Open Sync Center for details.';
-      } else if (operations.any((op) => op.isQueued)) {
+      } else if ((lifecycle?.remaining ?? 0) > 0 ||
+          operations.any((op) => op.isQueued)) {
         message = 'Sync pending. Open Sync Center for details.';
       } else if (manager.connection != OfflineConnection.online) {
         message = 'Sync failed. Open Sync Center for details.';
-      } else if (operations.any((op) => !previouslySynced.contains(op.id))) {
+      } else if (lifecycle?.inventoryPending == true) {
+        message =
+            'Production receipts are saved. The inventory refresh is pending.';
+      } else if ((lifecycle?.newlyConfirmed ?? 0) > 0 ||
+          operations.any((op) => !previouslySynced.contains(op.id))) {
         message = 'Sync completed';
       } else {
         message = 'No pending operations';
@@ -194,7 +182,9 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
     } finally {
       if (mounted) setState(() => _syncingHome = false);
     }
-    if (!mounted || manager.reads.scope != scope) {
+    if (!mounted ||
+        manager.reads.scope != scope ||
+        manager.reads.generation != generation) {
       return;
     }
     ScaffoldMessenger.of(context)
@@ -352,6 +342,7 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
             provider: productionOffline,
             offline: offline,
           ),
+        const ProductionAllocationStatus(),
         Row(
           children: [
             const Expanded(child: DashboardSectionTitle('Inventory')),
@@ -519,8 +510,10 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
         ),
 
         const SizedBox(height: 8),
+        const Text('Legacy production entry'),
+        const SizedBox(height: 8),
 
-        for (final category in _AnimalCategory.values)
+        for (final category in ProductionFeedCategory.values)
           _FeedNavigationRow(
             title: category.label,
             asset: category.animal,
@@ -534,7 +527,7 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
     );
   }
 
-  void _openFeedCategory(_AnimalCategory category) {
+  void _openFeedCategory(ProductionFeedCategory category) {
     final feeds = context.read<FeedProvider>();
     final batches = context.read<ProductionBatchProvider>();
     Navigator.of(context).push<void>(
@@ -1593,7 +1586,7 @@ class _FeedCategoryPage extends StatelessWidget {
     required this.onRecorded,
   });
 
-  final _AnimalCategory category;
+  final ProductionFeedCategory category;
   final ProductionBatchProvider batches;
   final Future<void> Function() onRecorded;
 

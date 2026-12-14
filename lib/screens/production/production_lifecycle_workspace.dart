@@ -1,12 +1,27 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../../api/api_client.dart';
+import '../../app/feedtrack_ui.dart';
 import '../../app/theme.dart';
 import '../../models/mobile_production_batch.dart';
 import '../../models/mobile_production_status.dart';
 import '../../models/production_quantities.dart';
 import '../../offline/mobile_production_store.dart';
+import '../../offline/offline_sync.dart';
+import '../../providers/feed_provider.dart';
 import '../../providers/mobile_production_provider.dart';
+import '../../providers/production_offline_provider.dart';
+import '../../providers/provisional_inventory_provider.dart';
+import '../../services/feed_formula_service.dart';
+import '../../services/mobile_production_api_service.dart';
+import 'create_production_batch_form.dart';
+import 'production_lifecycle_details.dart';
+import 'production_server_history.dart';
+import 'widgets/production_allocation_status.dart';
+import 'widgets/production_sync_status_badge.dart';
 
 class ProductionLifecycleWorkspace extends StatelessWidget {
   const ProductionLifecycleWorkspace({super.key});
@@ -17,14 +32,44 @@ class ProductionLifecycleWorkspace extends StatelessWidget {
 
     // Preserve compatibility with older dashboard
     // tests and screens without the lifecycle provider.
-    if (provider == null || !provider.isAvailable) {
+    if (provider == null ||
+        !provider.isAvailable ||
+        !provider.capabilities.canBrowse) {
       return const SizedBox.shrink();
     }
+    final batches = provider.filteredBatches;
+    final historyApi = context.read<MobileProductionApiService?>();
+    final sync = context.read<OfflineSync?>();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildHeader(provider),
+        const ProductionAllocationStatus(),
+        if (historyApi != null && sync != null)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              icon: const Icon(Icons.history),
+              label: const Text('Server production history'),
+              onPressed: () => Navigator.of(context).push<void>(
+                MaterialPageRoute(
+                  builder: (_) =>
+                      ProductionServerHistory(api: historyApi, sync: sync),
+                ),
+              ),
+            ),
+          ),
+        if (provider.capabilities.canPrepareBatch) ...[
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: context.read<FeedProvider?>() == null
+                ? null
+                : () => _openPreparation(context, provider),
+            icon: const Icon(Icons.add),
+            label: const Text('Create Production Batch'),
+          ),
+        ],
 
         const SizedBox(height: 10),
 
@@ -71,14 +116,14 @@ class ProductionLifecycleWorkspace extends StatelessWidget {
 
           const SizedBox(height: 10),
 
-          if (provider.filteredBatches.isEmpty)
+          if (batches.isEmpty)
             _buildEmptyState(provider)
           else
-            for (final batch in provider.filteredBatches)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: _LifecycleBatchCard(batch: batch),
-              ),
+            _LifecycleBatchList(
+              key: ValueKey((provider.activeAccount, provider.selectedStatus)),
+              batches: batches,
+              onOpen: (id) => _openBatch(context, provider, id),
+            ),
         ] else if (!provider.loading && !provider.hasError)
           const Text('Local production records have not been loaded.'),
 
@@ -88,6 +133,59 @@ class ProductionLifecycleWorkspace extends StatelessWidget {
 
         const SizedBox(height: 16),
       ],
+    );
+  }
+
+  void _openBatch(
+    BuildContext context,
+    MobileProductionProvider provider,
+    String id,
+  ) {
+    if (provider.activeAccount == null || !provider.capabilities.canBrowse) {
+      return;
+    }
+    final details = ProductionLifecycleDetails(
+      production: provider,
+      clientBatchUuid: id,
+      inventory: context.read<ProvisionalInventoryProvider?>(),
+    );
+    Navigator.of(context)
+        .push<void>(MaterialPageRoute(builder: (_) => details));
+  }
+
+  Future<void> _openPreparation(
+    BuildContext context,
+    MobileProductionProvider provider,
+  ) async {
+    final account = provider.activeAccount;
+    if (account == null || !provider.capabilities.canPrepareBatch) return;
+    final feeds = context.read<FeedProvider>();
+    final formulas = FeedFormulaService(
+      apiClient: context.read<ApiClient?>() ?? feeds.feedService.apiClient,
+    );
+    final readiness = context.read<ProductionOfflineProvider?>();
+    final inventory = context.read<ProvisionalInventoryProvider?>();
+    final result = await Navigator.of(context).push<MobileProductionBatch>(
+      MaterialPageRoute(
+        builder: (_) => CreateProductionBatchForm(
+          production: provider,
+          feeds: feeds,
+          formulas: formulas,
+          readiness: readiness,
+          inventory: inventory,
+        ),
+      ),
+    );
+    if (result == null ||
+        !context.mounted ||
+        provider.activeAccount != account) {
+      return;
+    }
+    await feedTrackResult(
+      context,
+      title: 'Pending batch recorded locally',
+      message:
+          '${result.feedName} · ${formatProductionKg(result.plannedQuantityGrams)} kg. Awaiting server confirmation.',
     );
   }
 
@@ -551,10 +649,84 @@ class _LifecycleMetricCard extends StatelessWidget {
   }
 }
 
+class _LifecycleBatchList extends StatefulWidget {
+  const _LifecycleBatchList({
+    required this.batches,
+    required this.onOpen,
+    super.key,
+  });
+
+  final List<MobileProductionBatch> batches;
+  final ValueChanged<String> onOpen;
+
+  @override
+  State<_LifecycleBatchList> createState() => _LifecycleBatchListState();
+}
+
+class _LifecycleBatchListState extends State<_LifecycleBatchList> {
+  static const _pageSize = 10;
+  int _page = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final count = widget.batches.length;
+    final lastPage = (count - 1) ~/ _pageSize;
+    final page = math.min(_page, lastPage);
+    final first = page * _pageSize;
+    final end = math.min(first + _pageSize, count);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (lastPage > 0)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Semantics(
+                  liveRegion: true,
+                  child: Text('Showing ${first + 1}–$end of $count batches'),
+                ),
+                OutlinedButton(
+                  onPressed: page > 0
+                      ? () => setState(() => _page = page - 1)
+                      : null,
+                  child: const Text('Previous page'),
+                ),
+                OutlinedButton(
+                  onPressed: page < lastPage
+                      ? () => setState(() => _page = page + 1)
+                      : null,
+                  child: const Text('Next page'),
+                ),
+              ],
+            ),
+          ),
+        for (final batch in widget.batches.getRange(first, end))
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: _LifecycleBatchCard(
+              key: ValueKey(batch.clientBatchUuid),
+              batch: batch,
+              onOpen: () => widget.onOpen(batch.clientBatchUuid),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
 class _LifecycleBatchCard extends StatelessWidget {
-  const _LifecycleBatchCard({required this.batch});
+  const _LifecycleBatchCard({
+    required this.batch,
+    required this.onOpen,
+    super.key,
+  });
 
   final MobileProductionBatch batch;
+  final VoidCallback onOpen;
 
   @override
   Widget build(BuildContext context) {
@@ -631,6 +803,11 @@ class _LifecycleBatchCard extends StatelessWidget {
                   ],
                 ),
               ),
+              IconButton(
+                tooltip: 'View lifecycle batch details',
+                onPressed: onOpen,
+                icon: const Icon(Icons.chevron_right),
+              ),
             ],
           ),
 
@@ -645,10 +822,7 @@ class _LifecycleBatchCard extends StatelessWidget {
                 color: color,
               ),
 
-              _LifecycleStatusBadge(
-                label: _syncLabel(batch.syncStatus),
-                color: _syncColor(batch.syncStatus),
-              ),
+              ProductionSyncStatusBadge(batch.syncStatus),
             ],
           ),
 
@@ -774,36 +948,5 @@ Color _statusColor(MobileProductionStatus status) {
     MobileProductionStatus.completed => AppTheme.blackForest,
 
     MobileProductionStatus.cancelled => Colors.red.shade700,
-  };
-}
-
-String _syncLabel(MobileProductionSyncStatus status) {
-  return switch (status) {
-    MobileProductionSyncStatus.pending => 'Local Only',
-
-    MobileProductionSyncStatus.synchronizing => 'Synchronizing',
-
-    MobileProductionSyncStatus.partiallyApplied => 'Partially Synced',
-
-    MobileProductionSyncStatus.applied => 'Server Confirmed',
-
-    MobileProductionSyncStatus.requiresReview => 'Requires Review',
-
-    MobileProductionSyncStatus.failed => 'Sync Failed',
-  };
-}
-
-Color _syncColor(MobileProductionSyncStatus status) {
-  return switch (status) {
-    MobileProductionSyncStatus.pending => Colors.grey.shade700,
-
-    MobileProductionSyncStatus.synchronizing => Colors.blue.shade700,
-
-    MobileProductionSyncStatus.partiallyApplied => Colors.orange.shade800,
-
-    MobileProductionSyncStatus.applied => AppTheme.blackForest,
-
-    MobileProductionSyncStatus.requiresReview ||
-    MobileProductionSyncStatus.failed => Colors.red.shade700,
   };
 }

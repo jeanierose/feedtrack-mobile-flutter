@@ -1,18 +1,28 @@
 import 'package:flutter/foundation.dart';
 
+import '../models/feed_formula.dart';
 import '../models/mobile_production_batch.dart';
+import '../models/mobile_production_operation.dart';
+import '../models/mobile_production_requests.dart';
 import '../models/mobile_production_status.dart';
+import '../models/production_lifecycle_capabilities.dart';
 import '../models/user.dart';
 import '../offline/mobile_production_store.dart';
 import '../offline/offline_reads.dart';
 import '../services/mobile_production_lifecycle_service.dart';
 
 class MobileProductionProvider extends ChangeNotifier {
-  MobileProductionProvider({required this.lifecycle});
+  MobileProductionProvider({
+    required this._lifecycle,
+    this.capabilities = const ProductionLifecycleCapabilities(),
+    this.onRecorded,
+  });
 
-  final MobileProductionLifecycleService lifecycle;
+  final MobileProductionLifecycleService _lifecycle;
+  final ProductionLifecycleCapabilities capabilities;
+  final void Function()? onRecorded;
 
-  MobileProductionStore get _store => lifecycle.store;
+  MobileProductionStore get _store => _lifecycle.store;
 
   OfflineReads get _reads => _store.reads;
 
@@ -26,12 +36,27 @@ class MobileProductionProvider extends ChangeNotifier {
   int _requestGeneration = 0;
 
   String? _error;
+  bool _recording = false;
+  MobileProductionException? _mutationFailure;
+  MobileProductionCreateRequest? _unconfirmed;
+  String? _unconfirmedBatch;
+  bool _retryAllowed = false;
+
+  static const _accountChanged = MobileProductionException(
+    'account_changed',
+    'The active account changed.',
+  );
+  static const _recordingUnconfirmed = MobileProductionException(
+    'recording_unconfirmed',
+    'FeedTrack could not confirm the local write. Check the local journal before retrying.',
+  );
 
   MobileProductionStatus? _selectedStatus;
 
   List<MobileProductionBatch> _batches = const [];
 
   List<MobileProductionRecoveryIssue> _recoveryIssues = const [];
+  Map<String, List<MobileProductionOperation>> _operationsByBatch = const {};
 
   // Account and loading state.
 
@@ -56,12 +81,55 @@ class MobileProductionProvider extends ChangeNotifier {
 
   bool get hasError => error != null;
 
+  ({String scope, int generation})? get activeAccount =>
+      isAvailable ? (scope: _scope!, generation: _accountGeneration!) : null;
+  bool get isRecording => isAvailable && _recording;
+  bool get canCreateProduction =>
+      isAvailable &&
+      capabilities.operationalCreationEnabled &&
+      !_recording &&
+      _unconfirmed == null &&
+      _unconfirmedBatch == null;
+  String? get mutationError => isAvailable ? _mutationFailure?.message : null;
+  String? get mutationErrorCode => isAvailable ? _mutationFailure?.code : null;
+  MobileProductionCreateRequest? get unconfirmedCreation =>
+      isAvailable ? _unconfirmed : null;
+  bool get canRetryUnconfirmed =>
+      isAvailable &&
+      capabilities.operationalCreationEnabled &&
+      !_recording &&
+      _unconfirmed != null &&
+      _retryAllowed;
+
+  bool hasUnconfirmedBatch(String id) => isAvailable && _unconfirmedBatch == id;
+
+  bool canRecordAction(String id, MobileProductionAction action) {
+    final batch = findBatch(id);
+    return canCreateProduction &&
+        batch != null &&
+        batch.localStatus == action.previousStatus &&
+        !batch.requiresReview &&
+        !_hasRecoveryIssue(id, _recoveryIssues);
+  }
+
+  Future<bool> verifyFormulation(FeedFormula formula) async {
+    final account = activeAccount;
+    final verify = _reads.verifyOfflineProduction;
+    final revision = formula.version;
+    if (account == null || verify == null || revision == null) return false;
+    final ready = await verify(formula.feedId, formula.id, revision);
+    return ready && activeAccount == account;
+  }
+
   // Local production records.
 
   List<MobileProductionBatch> get batches => isAvailable ? _batches : const [];
 
   List<MobileProductionRecoveryIssue> get recoveryIssues =>
       isAvailable ? _recoveryIssues : const [];
+
+  List<MobileProductionOperation> operationsForBatch(String id) =>
+      isAvailable ? _operationsByBatch[id] ?? const [] : const [];
 
   MobileProductionStatus? get selectedStatus =>
       isAvailable ? _selectedStatus : null;
@@ -165,12 +233,18 @@ class MobileProductionProvider extends ChangeNotifier {
 
     _batches = const [];
     _recoveryIssues = const [];
+    _operationsByBatch = const {};
 
     _selectedStatus = null;
 
     _loading = false;
     _hasLoaded = false;
     _error = null;
+    _recording = false;
+    _mutationFailure = null;
+    _unconfirmed = null;
+    _unconfirmedBatch = null;
+    _retryAllowed = false;
 
     _notify();
 
@@ -178,6 +252,169 @@ class MobileProductionProvider extends ChangeNotifier {
       await refresh();
     }
   }
+
+  Future<MobileProductionBatch> createProduction(
+    MobileProductionCreateRequest request,
+  ) => _runMutation(() {
+    if (_unconfirmed != null || _unconfirmedBatch != null) {
+      throw _recordingUnconfirmed;
+    }
+    return _record(request);
+  });
+
+  Future<MobileProductionBatch?> recoverCreation() => _runMutation(() async {
+    final request = _unconfirmed;
+    if (request == null) return null;
+
+    final account = activeAccount!;
+    _retryAllowed = false;
+    final batch = await _store.batch(request.intent.clientBatchUuid);
+    if (activeAccount != account) throw _accountChanged;
+    if (batch == null) {
+      _retryAllowed = true;
+      return null;
+    }
+
+    final operations = await _store.operationsForBatch(batch.clientBatchUuid);
+    if (activeAccount != account) throw _accountChanged;
+    if (operations.isEmpty ||
+        operations.first.operationUuid != request.intent.operationUuid) {
+      throw const MobileProductionException(
+        'creation_intent_conflict',
+        'The local journal contains a different creation intent for this batch.',
+      );
+    }
+    _unconfirmed = null;
+    await refresh();
+    return batch;
+  });
+
+  Future<MobileProductionBatch> retryUnconfirmedCreation() => _runMutation(() {
+    final request = _unconfirmed;
+    if (request == null || !_retryAllowed) throw _recordingUnconfirmed;
+    _retryAllowed = false;
+    return _record(request);
+  });
+
+  Future<MobileProductionBatch> _record(
+    MobileProductionCreateRequest request,
+  ) async {
+    final account = activeAccount!;
+    final MobileProductionBatch batch;
+    try {
+      batch = await _lifecycle.createProduction(
+        request,
+        checkAvailableStock: true,
+      );
+    } on MobileProductionException catch (failure) {
+      if (activeAccount != account) throw _accountChanged;
+      if (failure.code == 'recording_unconfirmed') {
+        _unconfirmed = request;
+      } else if (failure.code != 'journal_unavailable' &&
+          failure.code != 'journal_requires_review') {
+        _unconfirmed = null;
+      }
+      rethrow;
+    }
+    if (activeAccount != account) throw _accountChanged;
+    _unconfirmed = null;
+    _retryAllowed = false;
+    await refresh();
+    if (activeAccount == account) onRecorded?.call();
+    return batch;
+  }
+
+  Future<T> _runMutation<T>(Future<T> Function() action) async {
+    final account = activeAccount;
+    if (account == null) {
+      throw const MobileProductionException(
+        'ineligible_account',
+        'Sign in with an approved production staff account.',
+      );
+    }
+    if (!capabilities.operationalCreationEnabled) {
+      throw const MobileProductionException(
+        'lifecycle_creation_disabled',
+        'Recording becomes available when inventory integration and lifecycle synchronization are ready.',
+      );
+    }
+    if (_recording) {
+      throw const MobileProductionException(
+        'recording_in_progress',
+        'A production recording request is already in progress.',
+      );
+    }
+    _recording = true;
+    _mutationFailure = null;
+    _notify();
+    try {
+      if (activeAccount != account) throw _accountChanged;
+      final result = await action();
+      if (activeAccount != account) throw _accountChanged;
+      return result;
+    } on MobileProductionException catch (failure) {
+      if (activeAccount != account) throw _accountChanged;
+      _mutationFailure = failure;
+      rethrow;
+    } finally {
+      if (activeAccount == account) {
+        _recording = false;
+        _notify();
+      }
+    }
+  }
+
+  Future<MobileProductionBatch> startPendingBatch(String id) =>
+      _recordBatchAction(id, () => _lifecycle.startProduction(id));
+
+  Future<MobileProductionBatch> cancelPendingBatch(String id, String reason) =>
+      _recordBatchAction(
+        id,
+        () => _lifecycle.cancelProduction(clientBatchUuid: id, reason: reason),
+      );
+
+  Future<MobileProductionBatch> finishProduction(String id) =>
+      _recordBatchAction(id, () => _lifecycle.finishProduction(id));
+
+  Future<MobileProductionBatch> completeProduction({
+    required String clientBatchUuid,
+    required int actualOutputGrams,
+    String? remarks,
+  }) => _recordBatchAction(
+    clientBatchUuid,
+    () => _lifecycle.completeProduction(
+      clientBatchUuid: clientBatchUuid,
+      actualOutputGrams: actualOutputGrams,
+      remarks: remarks,
+    ),
+  );
+
+  Future<MobileProductionBatch> _recordBatchAction(
+    String id,
+    Future<MobileProductionBatch> Function() record,
+  ) => _runMutation(() async {
+    if (_unconfirmed != null || _unconfirmedBatch != null) {
+      throw _recordingUnconfirmed;
+    }
+    final account = activeAccount!;
+    try {
+      final batch = await record();
+      if (activeAccount != account) throw _accountChanged;
+      await refresh();
+      if (activeAccount == account) onRecorded?.call();
+      return batch;
+    } on MobileProductionException catch (failure) {
+      if (activeAccount != account) throw _accountChanged;
+      if (failure.code == 'recording_unconfirmed') {
+        _unconfirmedBatch = id;
+      } else if (failure.code == 'invalid_transition' ||
+          failure.code == 'batch_not_found' ||
+          failure.code == 'journal_requires_review') {
+        await refresh();
+      }
+      rethrow;
+    }
+  });
 
   // Reload the local production journal.
 
@@ -189,6 +426,7 @@ class MobileProductionProvider extends ChangeNotifier {
     final scope = _scope!;
     final accountGeneration = _reads.generation;
     final requestGeneration = ++_requestGeneration;
+    final uncertainAtStart = _unconfirmedBatch;
 
     _loading = true;
     _error = null;
@@ -202,10 +440,14 @@ class MobileProductionProvider extends ChangeNotifier {
         return;
       }
 
-      final recoveredBatches = recovery.batches.toList()
-        ..sort((left, right) => right.updatedAt.compareTo(left.updatedAt));
-
-      _batches = List.unmodifiable(recoveredBatches);
+      _batches = recovery.batches;
+      _operationsByBatch = recovery.operationsByBatch;
+      if (uncertainAtStart != null &&
+          _unconfirmedBatch == uncertainAtStart &&
+          !_hasRecoveryIssue(uncertainAtStart, recovery.issues) &&
+          recovery.operationsByBatch.containsKey(uncertainAtStart)) {
+        _unconfirmedBatch = null;
+      }
 
       _recoveryIssues = List.unmodifiable(recovery.issues);
 
@@ -260,6 +502,13 @@ class MobileProductionProvider extends ChangeNotifier {
 
   // Controlled account and request validation.
 
+  bool _hasRecoveryIssue(
+    String id,
+    List<MobileProductionRecoveryIssue> issues,
+  ) => issues.any(
+    (issue) => issue.clientBatchUuid == null || issue.clientBatchUuid == id,
+  );
+
   bool _isCurrent(String scope, int accountGeneration, int requestGeneration) {
     return !_disposed &&
         isAvailable &&
@@ -283,6 +532,7 @@ class MobileProductionProvider extends ChangeNotifier {
 
     _batches = const [];
     _recoveryIssues = const [];
+    _operationsByBatch = const {};
 
     super.dispose();
   }

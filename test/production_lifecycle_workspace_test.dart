@@ -1,9 +1,11 @@
 import 'dart:async';
 
 import 'package:feedtrack_fluttermobile/app/theme.dart';
+import 'package:feedtrack_fluttermobile/models/load_status.dart';
 import 'package:feedtrack_fluttermobile/models/mobile_production_batch.dart';
 import 'package:feedtrack_fluttermobile/models/mobile_production_operation.dart';
 import 'package:feedtrack_fluttermobile/models/mobile_production_status.dart';
+import 'package:feedtrack_fluttermobile/providers/feed_provider.dart';
 import 'package:feedtrack_fluttermobile/providers/mobile_production_provider.dart';
 import 'package:feedtrack_fluttermobile/screens/production/production_lifecycle_workspace.dart';
 import 'package:flutter/material.dart';
@@ -64,6 +66,7 @@ void main() {
     double width = 390,
     double textScale = 1,
     bool includeProvider = true,
+    FeedProvider? feeds,
   }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = Size(width, 844);
@@ -87,7 +90,12 @@ void main() {
       includeProvider
           ? ChangeNotifierProvider<MobileProductionProvider>.value(
               value: provider,
-              child: app,
+              child: feeds == null
+                  ? app
+                  : ChangeNotifierProvider<FeedProvider>.value(
+                      value: feeds,
+                      child: app,
+                    ),
             )
           : app,
     );
@@ -98,6 +106,50 @@ void main() {
     await pumpWorkspace(tester);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('workspace opens preparation with the standard recording gate', (
+    tester,
+  ) async {
+    final feeds = FeedProvider()..status = LoadStatus.success;
+    addTearDown(feeds.dispose);
+    await provider.select(productionStaff);
+    await pumpWorkspace(tester, feeds: feeds);
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.widgetWithText(OutlinedButton, 'Create Production Batch'),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.widgetWithText(AppBar, 'Create Production Batch'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('recording is not yet enabled'), findsOneWidget);
+    expect(
+      tester
+          .widget<FilledButton>(
+            find.widgetWithText(FilledButton, 'Create Production Batch'),
+          )
+          .onPressed,
+      isNull,
+    );
+    expect(await fixture.store.allOperations(), isEmpty);
+  });
+
+  testWidgets('a lifecycle card opens details for its own journal batch', (
+    tester,
+  ) async {
+    final batch = await record(MobileProductionStatus.pending, grams: 420000);
+    await showJournal(tester);
+    final details = find.byTooltip('View lifecycle batch details');
+    await tester.ensureVisible(details);
+    await tester.pump();
+    await tester.tap(details);
+    await tester.pumpAndSettle();
+    expect(find.text('Production Batch Details'), findsOneWidget);
+    expect(find.textContaining(batch.clientBatchUuid), findsOneWidget);
+    expect(find.text('420.000 kg'), findsOneWidget);
+    expect(await fixture.store.allOperations(), hasLength(1));
+  });
 
   void addDamagedRecord(String key, Map<String, Object?> value) {
     storage.rows[(journalTable, fixture.scope, key)] = value;
@@ -392,10 +444,42 @@ void main() {
     },
   );
 
+  testWidgets(
+    'lifecycle pages reach older records and reset on filter changes',
+    (tester) async {
+      for (var index = 1; index <= 12; index++) {
+        await record(MobileProductionStatus.pending, grams: index * 10000);
+      }
+      await record(MobileProductionStatus.completed);
+      await showJournal(tester);
+      final view = find.byTooltip('View lifecycle batch details');
+      final next = find.widgetWithText(OutlinedButton, 'Next page');
+      final previous = find.widgetWithText(OutlinedButton, 'Previous page');
+      expect(find.text('Showing 1–10 of 13 batches'), findsOneWidget);
+      expect(view, findsNWidgets(10));
+      await tapVisible(tester, next);
+      expect(find.text('Showing 11–13 of 13 batches'), findsOneWidget);
+      expect(view, findsNWidgets(3));
+      expect(tester.widget<OutlinedButton>(next).onPressed, isNull);
+      await tapVisible(tester, previous);
+      expect(view, findsNWidgets(10));
+      await tapVisible(tester, next);
+      await tapVisible(tester, statusChip('Pending'));
+      expect(find.text('Showing 1–10 of 12 batches'), findsOneWidget);
+      await tapVisible(tester, next);
+      expect(find.text('Showing 11–12 of 12 batches'), findsOneWidget);
+      expect(view, findsNWidgets(2));
+      await tapVisible(tester, view.first);
+      expect(find.text('Production Batch Details'), findsOneWidget);
+    },
+  );
+
   for (final (width, scale) in [
     (320.0, 1.0),
     (360.0, 1.0),
     (390.0, 1.0),
+    (414.0, 1.0),
+    (430.0, 1.0),
     (320.0, 2.0),
   ]) {
     testWidgets('workspace fits at ${width.toInt()} px with ${scale}x text', (

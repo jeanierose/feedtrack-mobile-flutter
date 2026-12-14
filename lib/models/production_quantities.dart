@@ -89,6 +89,25 @@ String productionPercentage(int part, int total) {
   return '${hundredths ~/ 100}.${(hundredths % 100).toString().padLeft(2, '0')}%';
 }
 
+class ProductionOutput {
+  const ProductionOutput({
+    required this.actualGrams,
+    required this.formulatedGrams,
+  });
+
+  static const sackWeightGrams = 50000;
+
+  final int actualGrams;
+  final int formulatedGrams;
+
+  int get differenceGrams => formulatedGrams - actualGrams;
+  int get fullSacks => actualGrams ~/ sackWeightGrams;
+  int get remainingGrams => actualGrams % sackWeightGrams;
+  double get yieldPercent => actualGrams * 100 / formulatedGrams;
+  String get formattedYield =>
+      productionPercentage(actualGrams, formulatedGrams);
+}
+
 const productionLossReasons = {
   'grinding': 'Grinding loss',
   'mixing': 'Mixing loss',

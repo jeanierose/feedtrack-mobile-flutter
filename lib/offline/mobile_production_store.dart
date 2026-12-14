@@ -9,6 +9,11 @@ import 'offline_reads.dart';
 import 'offline_store.dart';
 
 typedef _Account = ({String scope, int generation});
+
+Future<void> withProductionJournalLock(
+  String scope,
+  Future<void> Function() body,
+) => withOfflineLock('$scope/production-lifecycle', body);
 typedef _Recovered = ({
   MobileProductionBatch batch,
   List<MobileProductionOperation> operations,
@@ -41,11 +46,14 @@ class MobileProductionRecovery {
   MobileProductionRecovery(
     Iterable<MobileProductionBatch> batches,
     Iterable<MobileProductionRecoveryIssue> issues,
+    Map<String, List<MobileProductionOperation>> operations,
   ) : batches = List.unmodifiable(batches),
-      issues = List.unmodifiable(issues);
+      issues = List.unmodifiable(issues),
+      operationsByBatch = Map.unmodifiable(operations);
 
   final List<MobileProductionBatch> batches;
   final List<MobileProductionRecoveryIssue> issues;
+  final Map<String, List<MobileProductionOperation>> operationsByBatch;
 }
 
 class MobileProductionStore {
@@ -106,8 +114,16 @@ class MobileProductionStore {
   Future<MobileProductionRecovery> recover() => _forAccount((journal) {
     final batches =
         journal.batches.values.map((result) => result.batch).toList()
-          ..sort((left, right) => right.updatedAt.compareTo(left.updatedAt));
-    return MobileProductionRecovery(batches, journal.issues);
+          ..sort((left, right) {
+            final latest = right.updatedAt.compareTo(left.updatedAt);
+            return latest != 0
+                ? latest
+                : left.clientBatchUuid.compareTo(right.clientBatchUuid);
+          });
+    return MobileProductionRecovery(batches, journal.issues, {
+      for (final entry in journal.batches.entries)
+        entry.key: entry.value.operations,
+    });
   });
 
   Future<List<MobileProductionBatch>> batches() async =>
@@ -227,10 +243,16 @@ class MobileProductionStore {
   }
 
   Future<void> updateOperationSyncState(
-    MobileProductionOperation replacement,
-  ) async {
+    MobileProductionOperation replacement, {
+    MobileProductionDelivery? expected,
+    int? accountGeneration,
+  }) async {
     final account = _account();
-    if (replacement.accountScope != account.scope) throw _accountChanged;
+    if (replacement.accountScope != account.scope ||
+        (accountGeneration != null &&
+            accountGeneration != account.generation)) {
+      throw _accountChanged;
+    }
     await _locked(account, () async {
       final journal = await _read(account);
       _requireHealthy(journal, replacement.clientBatchUuid);
@@ -246,7 +268,10 @@ class MobileProductionStore {
         return;
       }
       if (original.syncStatus == MobileProductionOperationStatus.applied ||
-          replacement.delivery.attempts < original.delivery.attempts) {
+          replacement.delivery.attempts < original.delivery.attempts ||
+          (expected != null &&
+              jsonEncode(expected.toJson()) !=
+                  jsonEncode(original.delivery.toJson()))) {
         throw const MobileProductionException(
           'invalid_delivery',
           'Delivery metadata is older than the recorded result.',
@@ -264,7 +289,12 @@ class MobileProductionStore {
 
   Future<void> _locked(_Account account, Future<void> Function() work) async {
     try {
-      await withOfflineLock('${account.scope}/production-lifecycle', work);
+      // Legacy queue writers already serialize on the account lock. Acquire
+      // it first so allocation and journal append observe the same queue.
+      await withOfflineLock(
+        account.scope,
+        () => withProductionJournalLock(account.scope, work),
+      );
     } on StateError {
       _check(account);
       throw _journalUnavailable;

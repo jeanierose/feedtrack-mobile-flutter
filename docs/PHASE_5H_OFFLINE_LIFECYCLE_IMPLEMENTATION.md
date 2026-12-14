@@ -207,3 +207,233 @@ The existing checkout tap warning remains non-failing. The full Flutter suite, p
 ### Next implementation checkpoint
 
 **Phase 5H.5.2, Create Production Batch form.** Extend the existing provider and use a stable creation intent and verified formulations. Keep lifecycle submission behind the development/test gate until provisional inventory and ordered synchronization safeguards are verified.
+
+## Phase 5H.5.2 batch preparation and controlled recording
+
+| Path | Change |
+| --- | --- |
+| `lib/models/production_lifecycle_capabilities.dart` | Added immutable rollout settings for browsing, preparation, local mutation, provisional inventory, and synchronization. |
+| `lib/providers/mobile_production_provider.dart` | Added guarded journal recording, account-scoped mutation and failure state, recovery by UUID, and retry with the original request. |
+| `lib/offline/offline_runtime.dart` | Keeps default mutation capabilities disabled and exposes the gated provider to the widget tree. |
+| `lib/models/feed_formula.dart`, `lib/services/mobile_production_lifecycle_service.dart` | Share the downloaded stock evidence check. The provider requests an additional shortage check against the verified cached formula inside the journal's write path. |
+| `lib/screens/production/production_feed_category.dart`, `lib/screens/production/production_dashboard.dart` | Share the existing production category matching and identify the legacy workflow. |
+| `lib/screens/production/production_lifecycle_workspace.dart` | Opens the form with the current account's existing providers. A confirmed local write refreshes the workspace and produces a local recording notice. |
+| `lib/screens/production/create_production_batch_form.dart` | Added category, density, feed, formulation, production date, planned quantity, and remarks inputs. Handles explicit recipe reload, confirmation, and interrupted local writes. |
+| `lib/screens/production/widgets/lifecycle_quantity_input.dart`, `lib/screens/production/widgets/lifecycle_ingredient_requirements.dart` | Added exact kg and 50 kg sack entry and an ingredient preview with planned production, reference amounts, formulated input, allowance, stock, reservations, availability, and shortages. |
+| `test/create_production_batch_form_test.dart`, `test/mobile_production_provider_test.dart`, `test/production_lifecycle_workspace_test.dart`, `test/dashboard_wiring_test.dart` | Added fixture coverage for journal writes, uncertain outcomes, account changes, recipe and stock checks, workspace entry, and layout. |
+| `docs/PHASE_5H_OFFLINE_LIFECYCLE_IMPLEMENTATION.md` | Recorded this implementation and its verification. |
+
+The form reuses `FeedProvider`, `FeedFormulaService`, downloaded readiness, the local journal, and the existing integer-gram ingredient calculation. One sack is 50 kg. Entry and unit conversion use three decimal places and exact integer grams. A conversion that cannot be represented at the target precision asks staff to enter a new amount. The production date uses the existing Philippine business date. The preview uses the selected approved formulation and only displays stock as verified when its saved physical, reserved, and available values agree. Missing or insufficient evidence blocks recording.
+
+The form checks the selected formulation revision again before confirmation. Changes in feed invalidate dependent selections and late responses. A superseded formulation requires an explicit reload while keeping the date, quantity, and remarks. The recording path checks the account and the current cached revision and stock again. It returns the journal's Pending batch only after persistence is confirmed. Each form allocates one creation intent. A lost acknowledgment freezes the original payload and brings the journal recovery controls into view. A matching operation resolves the write. A healthy read that finds no matching batch permits retrying with the same UUIDs. Concurrent or old-account results cannot replace a new account's state.
+
+The default app allows browsing and preparation. Recording requires all three mutation safeguards through the provider, including on debug builds. Isolated tests inject those capabilities. The gate governs rollout and operates alongside Laravel authorization and inventory validation. Provisional stock projection, Laravel lifecycle synchronization, and physical Android confirmation remain pending. There are no Laravel or schema changes. Feed Category and legacy Batch History remain accessible.
+
+### Automated verification
+
+| Command or check | Result |
+| --- | --- |
+| `dart format` and `flutter --no-version-check analyze --no-pub` on the 15 changed Dart files | Passed with no analyzer issues. |
+| `flutter --no-version-check test --no-pub --reporter expanded --concurrency=2 test/create_production_batch_form_test.dart test/mobile_production_provider_test.dart test/mobile_production_lifecycle_test.dart test/production_lifecycle_workspace_test.dart` | 82 passed. |
+| The same test options with `test/production_formulation_cache_test.dart test/production_offline_readiness_test.dart` | 34 passed. |
+| The same test options with `test/dashboard_wiring_test.dart` | 39 passed. The existing checkout tap warning remains non-failing. |
+| `git diff --check` | Passed. |
+
+The full Flutter suite and physical Android verification were deferred. No emulator or operational inventory was used.
+
+### Browser verification steps
+
+The isolated Laravel fixture answered its health check. The first headless Chrome run timed out before requesting the app. A retry outside the sandbox rendered the 390 px Flutter sign-in screen against a copy of the isolated SQLite fixture. The sign-in request timed out before opening the Production tab. These steps cover the remaining live checks.
+
+Use a separate Chrome profile and an isolated Laravel SQLite fixture with an approved Production Staff user, one feed with an approved formula and known stock, and one feed without a usable formula.
+
+1. Sign in against the fixture. From Home, refresh production data and wait for the readiness result.
+2. Open the Production tab and select **Create Production Batch**. Select a feed category, choose a matching feed and its formulation, then enter 500 kg. Check the requirement and stock rows against the fixture. Switch to Sacks and check that 10.000 sacks preserves the preview.
+3. Select the feed with no usable formula and inspect the empty-state warning. Return to the valid feed. In the isolated fixture, publish a newer revision and refresh production data. Check that an open draft reports the changed formulation and preserves the date, quantity, and remarks during **Reload Formulation**.
+4. Confirm the submission button stays disabled. Return to the Production tab and open a Feed Category and **Batch History**. Check at 320 and 390 px for horizontal overflow and inspect the browser console for Flutter runtime errors. Repeat at increased text size.
+
+## Phase 5H.5.3 Pending batch details and controlled actions
+
+| Path | Change |
+| --- | --- |
+| `lib/screens/production/production_lifecycle_details.dart` | Added a journal-backed details screen with the saved formulation, quantities, remarks, timestamps, server confirmation and conflict information, plus Pending-only Start and Cancel controls. |
+| `lib/screens/production/widgets/production_lifecycle_timeline.dart`, `lib/screens/production/widgets/production_sync_status_badge.dart` | Added local and server lifecycle timestamps and a synchronization badge shared with the workspace. |
+| `lib/screens/production/production_lifecycle_workspace.dart` | Added a details action to each lifecycle card. The route receives the existing provider and the batch UUID. |
+| `lib/providers/mobile_production_provider.dart` | Routes Start and Cancel through the same rollout gate and existing lifecycle service. Guards overlapping mutations and requires a fresh journal read after an unacknowledged transition. |
+| `test/production_lifecycle_details_test.dart`, `test/production_lifecycle_workspace_test.dart` | Added details navigation, layout, authorization gate, confirmation, validation, real journal transitions, recovery, and account switching tests. |
+
+Opening a batch displays its latest recoverable status and original production evidence. Start requires explicit confirmation. Cancel requires a nonblank reason within the server's existing 2,000-character limit. The service checks the latest status under the journal write lock. Confirmed local appends update the shared provider to In Progress or Cancelled. Server confirmation remains separate, and the default runtime keeps both actions disabled. Provisional inventory projection and ordered Laravel synchronization remain prerequisites for operational rollout.
+
+The combined run passed **163 tests** with zero failures. It used `flutter --no-version-check test --no-pub --reporter expanded --concurrency=2` with `test/production_lifecycle_details_test.dart`, `test/create_production_batch_form_test.dart`, `test/mobile_production_provider_test.dart`, `test/mobile_production_lifecycle_test.dart`, `test/production_lifecycle_workspace_test.dart`, `test/dashboard_wiring_test.dart`, `test/production_formulation_cache_test.dart`, and `test/production_offline_readiness_test.dart`.
+
+Formatting completed, targeted analysis of all 19 changed Dart files found no issues, and `git diff --check` passed.
+
+The Flutter Web debug build passed with the API URL pointing to the isolated fixture. It used `flutter --no-version-check build web --debug --no-pub --no-web-resources-cdn --dart-define=FEEDTRACK_API_BASE_URL=http://127.0.0.1:38945/api --output=.dart_tool/phase5h52/web`.
+
+The next checkpoint is **Phase 5H.5.4, In Progress batch details and controlled Finish Production**.
+
+## Phase 5H.5.4 In Progress batch details and controlled Finish Production
+
+`lib/providers/mobile_production_provider.dart` extends the existing account-scoped recording coordinator to Finish. The provider delegates to `MobileProductionLifecycleService.finishProduction`, which checks the recovered In Progress state under the journal lock and appends the empty sequence-three payload. The earlier start and formulation evidence remain intact. Journal refresh resolves interrupted acknowledgment before retry. The default runtime still gates all mutations.
+
+`lib/screens/production/production_lifecycle_details.dart` shows Finish as the only ordinary In Progress action, uses the shared confirmation dialog, and describes the server confirmation state separately from material inventory. `test/mobile_production_provider_test.dart` and `test/production_lifecycle_details_test.dart` cover the gate, confirmation, sequence and payload, duplicate prevention, acknowledgment recovery, and inventory preservation.
+
+`flutter --no-version-check test --no-pub --reporter expanded --concurrency=2 test/production_lifecycle_details_test.dart test/mobile_production_provider_test.dart` passed 34 tests. Live browser verification is tracked with the completed interface checks. The next implementation checkpoint is **Phase 5H.5.5, Awaiting Results and controlled completion**.
+
+## Phase 5H.5.5 Awaiting Results and controlled completion
+
+`lib/screens/production/production_results_form.dart` adds `ProductionResultsForm` using the provider and batch UUID passed by `ProductionLifecycleDetails` in `lib/screens/production/production_lifecycle_details.dart`. The default app permits preparation and keeps submission gated. The form refreshes the batch before confirmation, validates the recorded state again inside the service, retains drafts through read errors, and hides the old account's information after a switch. An interrupted write freezes the submitted draft until recovery finds the saved result or confirms that a retry is safe.
+
+`lib/providers/mobile_production_provider.dart` adds `completeProduction` using the existing account guard and `MobileProductionLifecycleService.completeProduction`. Only actual output and optional remarks enter the immutable sequence-four payload. `lib/models/production_quantities.dart`, `lib/models/mobile_production_batch.dart`, and `lib/screens/production/widgets/production_output_summary.dart` share exact gram calculations for the preview and saved results. Zero is valid, empty output is unavailable, and the measured difference is based on formulated input. `lib/screens/production/widgets/production_lifecycle_timeline.dart` supplies the Philippine timestamp display to both screens.
+
+`flutter --no-version-check test --no-pub --reporter expanded --concurrency=2 test/production_results_form_test.dart test/production_lifecycle_details_test.dart test/mobile_production_provider_test.dart` passed 39 tests. The new results tests cover the default gate, validation, derived amounts, confirmation, immutable records, a late result, uncertain writes, and account isolation. Live browser actions remain for isolated verification. The next implementation checkpoint is **Phase 5H.5.6, Completed Batch Details**.
+
+## Phase 5H.5.6 Completed batch details and recorded timeline
+
+`lib/screens/production/production_lifecycle_details.dart` extends the existing `ProductionLifecycleDetails` with read-only output, yield, difference and sack quantities via `ProductionOutputSummary`. Historical ingredients show the saved reference, required quantity, revision, and availability at download. Creation and completion remarks remain separate. A local completion leaves finished feed availability unconfirmed.
+
+`lib/offline/mobile_production_store.dart` includes the already validated operations with each recovery snapshot. `lib/providers/mobile_production_provider.dart` publishes that history under the same account and refresh generation as the batch. The timeline in `lib/screens/production/widgets/production_lifecycle_timeline.dart` reads actual recorded operations and their individual delivery status. It uses Philippine time for device and server timestamps. Refresh preserves a mutation block if damaged journal records prevent reliable recovery.
+
+`test/production_lifecycle_details_test.dart` covers completed output, historical formulation evidence, applied operation prefixes, zero, and terminal controls. The terminal regression run below passed. The next checkpoint was **Phase 5H.5.7, Cancelled Batch Details**.
+
+## Phase 5H.5.7 Cancelled batch details
+
+`lib/screens/production/production_lifecycle_details.dart` presents the saved reason and known server cancellation state. The shared timeline shows the recorded Create and Cancel stages. The existing guarded mutation service and the original journal entries are preserved. Phase 5H.6 will provide provisional reservation evidence.
+
+`test/production_lifecycle_details_test.dart` checks a long cancellation reason at 320 px with 2× text, the original formulation, the local and server timestamps, and the two-operation terminal history. The targeted run passed **56 tests** using `flutter --no-version-check test --no-pub --reporter expanded --concurrency=2 test/production_lifecycle_details_test.dart test/production_results_form_test.dart test/mobile_production_provider_test.dart test/mobile_production_lifecycle_test.dart`. Live verification is tracked with the combined checks. The next checkpoint is **Phase 5H.5.8, Responsive Interface and UI Consistency**.
+
+## Phase 5H.5.8 Responsive and bounded lifecycle workspace
+
+`lib/screens/production/production_lifecycle_workspace.dart` adds ten-record pages inside the existing Production scroll view. Counts and navigation preserve access to older batches and reset pages when the active account or filter changes. `lib/offline/mobile_production_store.dart` and `lib/providers/mobile_production_provider.dart` keep equal-timestamp records in a deterministic order using the existing batch UUID. Refresh uses the same journal read, and the existing recovery panel remains accessible.
+
+`lib/screens/production/widgets/production_sync_status_badge.dart` uses the shared neutral badge for local-only records. `lib/screens/production/widgets/production_lifecycle_timeline.dart` pairs saved stage labels with icons and continues to show delivery status in text. `test/production_lifecycle_workspace_test.dart` checks pagination, the filter reset, older record navigation, and widths of 320, 360, 390, 414, and 430 px including 2× text. These checks passed in the Phase 5H.5.9 targeted run.
+
+## Phase 5H.5.9 Lifecycle interface verification
+
+`test/create_production_batch_form_test.dart` exercises preparation, Start, Finish and Complete with the same scoped provider and reads all four original operations through a recreated journal store. `test/mobile_production_provider_test.dart` checks overlapping completion attempts, disposal and account switching during a write, and an unresolved write with damaged journal evidence. The controlled fixture enables the rollout checks only for tests. All application mutation entry points still depend on the same gate.
+
+Formatting ran on all 25 changed Dart files. Targeted analysis found one missing-braces lint in the new end-to-end test harness, which was corrected. The targeted run passed **181 tests** using `flutter --no-version-check test --no-pub --reporter expanded --concurrency=2` with `test/mobile_production_provider_test.dart`, `test/mobile_production_lifecycle_test.dart`, `test/production_lifecycle_workspace_test.dart`, `test/create_production_batch_form_test.dart`, `test/production_lifecycle_details_test.dart`, `test/production_results_form_test.dart`, `test/dashboard_wiring_test.dart`, `test/production_formulation_cache_test.dart`, and `test/production_offline_readiness_test.dart`. The existing checkout tap warning remains non-failing.
+
+`flutter --no-version-check test --no-pub --reporter expanded --concurrency=2 --dart-define=FEEDTRACK_SQLITE_FIXTURE_PHP=php` passed **331 tests** with zero failures. The run enabled the opt-in desktop SQLite upgrade fixture and checked that all four operation UUIDs survive journal recovery. Full `flutter --no-version-check analyze --no-pub` found no issues. The final format check found zero changes across 25 Dart files, and `git diff --check` passed.
+
+The release Web build passed in 609.0 seconds with `flutter --no-version-check build web --no-pub --no-web-resources-cdn --no-wasm-dry-run --dart-define=FEEDTRACK_API_BASE_URL=http://127.0.0.1:38945/api --output=.dart_tool/phase5h5/web`. The build targets JavaScript and uses the isolated fixture address.
+
+### Isolated Chrome and device verification
+
+The Windows fixture uses a copied SQLite database and a Laravel process bound to loopback port 38945. A read-only SQLite check confirmed that the fixture account is approved Production Staff and that its fixture credentials verify. The browser API URL matches the fixture address. Both health probes returned HTTP 500. The PHP server log recorded its 30-second execution limit in Composer's class loader before a response from Laravel, including on the approved retry outside the sandbox. Laravel's local configuration uses the framework's default API CORS policy. Preflight and sign-in could not be measured after the failed health check. The previous Chrome run reached the sign-in screen and timed out before opening Production. The diagnostic used the existing authentication, CORS, and app timeout settings. The Phase 5H.5.2 manual steps above remain applicable once the fixture responds.
+
+Physical Android verification, SQLite upgrade and process restart on a device, isolated MySQL concurrency, and the remaining Phase 5H.3E offline Chrome checks are pending.
+
+When the fixture is healthy, use the Production status filters to open batches already recorded in an isolated journal. Check the Finish gate on an In Progress batch and the submission gate in Record Results. Check the original formulation, quantities, timestamps, and individual server acknowledgments on terminal batches. With more than ten records, use Next page and Previous page and open an older batch. Keep the standard rollout capabilities while checking these screens.
+
+### Continuation checkpoint
+
+Phase 5H.5 is implemented and automatically verified. The standard app keeps Create, Start, Finish, Complete, and Cancel gated until the provisional inventory and ordered Laravel synchronization safeguards are in place. Work stops at **Phase 5H.6.1, Provisional Inventory Architecture and Authoritative Snapshot Contract**.
+
+## Phase 5H.6.1 Authoritative snapshot contract
+
+Laravel adds `GET /api/production-lifecycle/inventory-snapshot` to the approved Production Staff API group. The new `app/Services/MobileProductionInventorySnapshotService.php` and changes to `app/Http/Controllers/Api/MobileProductionLifecycleApiController.php` and `routes/api.php` return inventory quantities and exact operation receipt identities for at most 80 requested batch UUIDs. Receipts contain batch, sequence, operation UUID, action, and status. Coverage describes the requested batch set. The endpoint uses the existing inventory and receipt tables and requires no migration.
+
+One writer-side SQL statement reads both inventory and receipts. InnoDB consistent reads at READ COMMITTED or REPEATABLE READ provide one statement view, and SQLite reads a statement snapshot. The endpoint requires a supported isolation mode. The lifecycle synchronization transaction already commits inventory and applied receipts together. The UUID identifies this response and carries no ordering semantics. A two-connection MySQL 8.4.6 fixture check at READ COMMITTED observed the old stock and receipt prefix before commit, then the new stock and matching operation UUID together after commit.
+
+## Phase 5H.6.2 Snapshot validation and persistence
+
+`lib/models/production_inventory_snapshot.dart` validates versioned inventory rows, exact three-place kilogram strings, signed availability, receipt identity and order, and account scope. The model uses integer grams for calculations. `ProductionInventorySnapshotService.download` in `lib/services/production_inventory_snapshot_service.dart` uses the existing pinned API token. `ProductionInventorySnapshotStore.replace` in `lib/offline/production_inventory_snapshot_store.dart` stores the complete response and legacy receipt witnesses together in the existing scoped snapshot table. Replacement checks read-back. A failed persistent write blocks the active scope in memory and attempts to preserve a durable block.
+
+## Phase 5H.6.3 Provisional inventory projection
+
+`lib/models/provisional_inventory.dart` and `ProvisionalInventoryService.project` in `lib/services/provisional_inventory_service.dart` reconstruct reservations, deductions, releases, and separate provisional output from the immutable journal. An exact applied receipt suppresses that delta. An unsent local action contributes a delta. A mismatched or potentially in-flight operation leaves its affected materials unresolved. An unconfirmed release of a server reservation remains excluded from safe allocatable stock.
+
+## Phase 5H.6.4 Atomic allocation
+
+`MobileProductionLifecycleService.createProduction` in `lib/services/mobile_production_lifecycle_service.dart` checks projected availability inside the per-account journal lock in `lib/offline/mobile_production_store.dart` before appending a new Create. It reads the legacy queue under the same account lock used by its writers. Snapshot replacement uses the journal lock. A retry with the same durable creation intent returns the existing operation ahead of another allocation check.
+
+## Phase 5H.6.5 Lifecycle effects
+
+Start verifies the existing reservation and stock using the same locked projection. Finish records the physical milestone without a material effect. Complete contributes actual output to the provisional display only. Cancel releases only the saved batch requirements, with an additional hold for any central reservation not yet released in the authoritative view.
+
+## Phase 5H.6.6 Legacy compatibility
+
+Known unsent measured legacy batches contribute only their actual saved ingredient use. An ambiguous delivery blocks its identified materials. An unreadable batch or older payload without reliable measurements blocks allocation for the account. `ProvisionalInventoryService.observedLegacyReceipts` captures synchronized legacy receipts before the writer-side snapshot read. The original queue and payloads are preserved. Before enabling lifecycle mutations alongside the legacy workflow, either enforce the same allocation check on legacy writes under the shared lock or transition off that write path.
+
+## Phase 5H.6.7 Runtime and readiness
+
+`ProvisionalInventoryProvider` in `lib/providers/provisional_inventory_provider.dart` reloads on account selection, journal and legacy queue changes, snapshot replacement, and cache clearing. `lib/offline/offline_runtime.dart` uses the existing OfflineReads, API client, authorization, journal, and connectivity path. `lib/providers/production_offline_provider.dart` passes its already authorized token to the snapshot refresh after reference-data refresh. The two providers expose separate results. The application retains the existing disabled mutation policy.
+
+## Phase 5H.6.8 Production interface
+
+`create_production_batch_form.dart` uses safe allocatable stock from the same projection used under the allocation lock. `widgets/lifecycle_ingredient_requirements.dart` shows requirements, shortages, and expandable server and projected stock values. `production_lifecycle_details.dart` labels reservation, deduction, output, and release using each operation’s inclusion evidence. `production_dashboard.dart`, `production_lifecycle_workspace.dart`, and `widgets/production_allocation_status.dart` show allocation readiness separately from reference data. The Inventory tab and selling workflows continue to use authoritative stock.
+
+## Phase 5H.6.9 Verification checkpoint
+
+Tests in `test/provisional_inventory_test.dart`, `test/provisional_inventory_allocation_test.dart`, and `test/production_inventory_reconciliation_test.dart` cover the snapshot contract, inclusion cases, scope isolation, legacy records, interrupted evidence, concurrent allocation, and responsive previews. The targeted Flutter run passed **208 tests**, including lifecycle, formulation, readiness, offline sync, and dashboard regressions. `flutter --no-version-check test --no-pub --reporter expanded --concurrency=2 --dart-define=FEEDTRACK_SQLITE_FIXTURE_PHP=php` passed **350 tests**. `flutter --no-version-check analyze --no-pub` found no issues. Dart formatting and `git diff --check` passed.
+
+The JavaScript Web release build passed in 405.4 seconds. `flutter --no-version-check build web --no-pub --no-web-resources-cdn --no-wasm-dry-run --dart-define=FEEDTRACK_API_BASE_URL=http://127.0.0.1:38945/api --output=.dart_tool/phase5h6/web` produced `index.html`, `main.dart.js`, and the asset manifest. The main JavaScript bundle contains the isolated loopback API URL.
+
+The isolated Laravel run passed **47 tests and 758 assertions** across the new `tests/Feature/MobileProductionInventorySnapshotTest.php` and the existing `MobileProductionLifecycleSyncTest.php`, `ProductionLifecycleTest.php`, and `ProductionLifecycleWebTest.php`. PHP syntax checks and Pint passed for the four changed backend files. The configuration check confirmed `testing / sqlite / :memory:` before executing PHPUnit. The MySQL check used the Flutter workspace fixture script `.dart_tool/phase5h6/backend/mysql-snapshot.php`, the Laravel checkout, and the disposable server on loopback port 33317. The server was shut down afterward. The check covers snapshot visibility across one concurrent writer and reader. Broader lifecycle contention and other-device verification remain pending.
+
+The prior browser fixture log recorded PHP's 30-second execution limit expiring in Composer's autoloader. The isolated probe used PHP 8.4.13 at `C:/Program Files/php/php.exe`, with `php.ini` in the same directory and CLI `max_execution_time=0`. Composer's installed metadata was present and PHP booted Laravel in the isolated tests. The browser fixture used a copied SQLite database and enabled CLI OPcache for its own PHP process. It returned HTTP 200 for health, HTTP 204 for CORS, HTTP 200 for approved Production Staff sign-in, and HTTP 200 for the snapshot with two inventory rows. One sign-in took 22.59 seconds. A second probe measured 5.29 seconds on its first sign-in and 13.50 seconds after warming routes. Flutter's existing sign-in deadline is 15 seconds. No observed evidence identified antivirus or OneDrive as a cause.
+
+The final warm-up returned HTTP 200 for sign-in in 5.57 seconds and the earlier snapshot request in that run returned HTTP 200 in 6.49 seconds. The release app loaded in headless Chrome at 390 px. Its login preflight returned HTTP 204, but the UI displayed `The request timed out` before opening Production. The PHP server logged 26 seconds from accepting to closing the subsequent connection. Live allocation readiness, reference-data download, batch preparation, shortage, legacy entry, and projection recovery remain pending, as do the Phase 5H.3E manual refresh, offline formulation, offline restart, reconnect, and missing-snapshot checks.
+
+For manual browser verification, use the isolated Laravel fixture and a fresh Chrome profile. Sign in as the fixture Production Staff account. Use **Refresh production data** on Production Home and check allocation readiness in the Production workspace. Prepare a batch with Pig, Fixture Starter Feed, and Production browser reference. For 10 kg, compare ingredient requirements with the reference and expand **Stock details** to compare server stock with safe allocatable stock. Increase the plan to 100 kg and verify the shortage and disabled action. Open the legacy entry from Production without posting a batch. After a verified refresh, disconnect the API, reopen the app in the same profile, and check the saved inventory and formulation before reconnecting. In a separate disposable profile or fixture, remove the scoped inventory snapshot, confirm that allocation is marked unverified, and refresh to restore it. Use a fixture with previously saved journal operations to verify provisional recovery and inspect the included and unresolved effects on individual batch details.
+
+Actual Android checks remain pending for SQLite v1-to-v2 upgrade, legacy record preservation, secure token restoration, offline process restart, account switching, aged snapshot and journal recovery, and physical-device responsiveness.
+
+The allocation lock protects cooperating writers in one supported device or same-origin browser profile and account. Other devices, profiles, accounts, central transactions, and physical use can change material availability. Laravel remains authoritative. Guaranteed authorization to consume materials offline requires a separate server-confirmed allocation policy.
+
+### Continuation checkpoint
+
+Phase 5H.6 implementation and automated verification are complete. The existing standard policy keeps Create, Start, Finish, Complete, and Cancel disabled. The next implementation checkpoint is **Phase 5H.7.1, Flutter Lifecycle API Service and Strict Synchronization Response Models**.
+
+## Phase 5H.7.1 Lifecycle API and receipt validation
+
+`lib/services/mobile_production_api_service.dart` sends `MobileProductionOperation.toApiPayload()` to `POST /api/production-lifecycle/sync` through the shared Dio client with the pinned session. `lib/models/mobile_production_sync_response.dart` validates the exact operation identity, historical action status, sequence, timestamps, central production identity, immutable formulation and integer-gram quantities. It distinguishes proved conflict envelopes from incomplete or ambiguous responses. `test/mobile_production_api_service_test.dart` passed 11 targeted tests with `flutter --no-version-check test --no-pub --reporter expanded test/mobile_production_api_service_test.dart`.
+
+## Phase 5H.7.2 Persistent delivery and recovery
+
+`lib/models/mobile_production_operation.dart` stores optional uncertainty and error metadata in the existing journal row. `MobileProductionStore.updateOperationSyncState` in `lib/offline/mobile_production_store.dart` checks the expected previous delivery state and account generation when supplied. The existing journal lock and write read-back protect each update. Delivery records preserve original payloads and timestamps. The coordinator persists the attempt before transmission and advances only after the receipt is saved. HTTP and local persistence remain separate boundaries, so interrupted requests can replay the same immutable operation.
+
+## Phase 5H.7.3 Ordered delivery
+
+`lib/offline/mobile_production_sync.dart` introduces `MobileProductionSync.run`, which revalidates the account, preserves scoped recovery diagnostics, and picks only the earliest unresolved operation in each intact batch. It revalidates stored predecessor receipts before sending a dependent operation. It uses a separate per-account delivery lock across the network request. The journal lock is held only while reading or persisting local state. Focused verification covered unverified predecessors, lost acknowledgments, restart recovery, write failures, and account switching.
+
+## Phase 5H.7.4 Retry, replay, and conflict classification
+
+The coordinator persists retries with exponential backoff and honors `Retry-After`. An interrupted attempt keeps its original identity. A malformed receipt, HTTP 500 or timeout leaves the outcome uncertain. Authorization failures pause delivery. A sequence discrepancy or durable conflict keeps the affected batch for review and prevents delivery of its dependent operations. Unrelated intact batches remain eligible. No action generates replacement identifiers. Laravel `app/Services/MobileProductionSyncService.php` now catches unique-constraint errors from a strict insert and verifies the actual conflicting operation or sequence. Other insert failures roll back instead of yielding a false sequence conflict.
+
+## Phase 5H.7.5 Authoritative inventory reconciliation
+
+`lib/providers/provisional_inventory_provider.dart` coalesces refreshes and prioritizes touched batches during post-delivery refresh. The coordinator keeps a valid business receipt when the inventory refresh fails and schedules another inventory read. A matching writer-side snapshot proves inclusion separately from receipt delivery. An older snapshot or incomplete evidence keeps affected allocation blocked. This phase reuses the snapshot and projection models introduced in Phase 5H.6.
+
+## Phase 5H.7.6 Authorized server history
+
+`MobileProductionApiService.history` reuses the authenticated `GET /api/production-lifecycle/batches` endpoint. `lib/models/mobile_production_history_record.dart` validates page identity, operation lineage, exact quantities, timestamps, and stable IDs. `lib/screens/production/production_server_history.dart` loads pages and links server evidence to local entries by batch UUID, central production ID, and original operation content where both exist. Imported entries are read-only, and server history cannot prove that an uncertain operation failed to commit. Local and legacy history remain accessible. `app/Http/Controllers/Api/MobileProductionLifecycleApiController.php` adds private no-store history responses and exposes the synchronization replay metadata to authorized cross-origin clients. `tests/Feature/MobileProductionLifecycleSyncTest.php` covers the response headers.
+
+## Phase 5H.7.7 Runtime integration
+
+`lib/offline/offline_runtime.dart` registers the coordinator and transport on the existing account, storage, and API client. `lib/offline/offline_sync.dart` runs lifecycle delivery after the legacy queue releases its lock and before refreshing reference data. It schedules lifecycle retries with its existing timer and invokes the same flow on login, reconnect, resume, and manual sync. The `onRecorded` callback in `lib/providers/mobile_production_provider.dart` checks for delivery after a successfully persisted local action. Journal or snapshot refresh alone does not trigger another synchronization run.
+
+## Phase 5H.7.8 Sync Center and production presentation
+
+`lib/offline/offline_widgets.dart` adds a paginated, account-scoped lifecycle queue alongside existing transactions. It displays sequence, attempts, confirmation, retry, and review states. `production_dashboard.dart`, `production_lifecycle_workspace.dart`, and `widgets/production_lifecycle_timeline.dart` surface actual delivery outcomes and read-only server history. The standard runtime still disables all five ordinary lifecycle recording actions.
+
+## Phase 5H.7.9 Integration and regression verification
+
+The isolated SQLite Laravel suite passed **48 tests and 767 assertions**. Pint passed for the three Phase 5H.7 backend files. A separate fresh SQLite copy produced six real Laravel receipts for the completed and cancelled workflows, an exact Create replay, account-scoped history, and authoritative stock receipts. Flutter parsed those actual Laravel responses and verified operation identities, zero output, and stock receipt coverage. The broader targeted Flutter run passed **158 tests** and targeted analysis found no issues. The follow-up run passed **26 focused tests**, including the predecessor revalidation and Sync Center at 320 px. The full regression command `flutter --no-version-check test --no-pub --reporter expanded --concurrency=2 --dart-define=FEEDTRACK_SQLITE_FIXTURE_PHP=php` passed **375 tests**. `flutter --no-version-check analyze --no-pub` found no issues.
+
+The focused suite uses `test/mobile_production_api_service_test.dart`, `test/mobile_production_sync_test.dart`, and `test/mobile_production_history_test.dart`, plus the disposable `.dart_tool/phase5h7/contract_test.dart` generated for live Laravel contract validation. Dart formatting and both repositories' `git diff --check` passed.
+
+The JavaScript Web release built in 107.1 seconds with `flutter --no-version-check build web --no-pub --no-web-resources-cdn --no-wasm-dry-run --dart-define=FEEDTRACK_API_BASE_URL=http://127.0.0.1:38945/api --output=.dart_tool/phase5h7/web`. The generated HTML, JavaScript, and asset manifest were checked. The bundle contains the isolated loopback API address.
+
+The disposable MySQL 8.4.6 fixture used independent PHP workers and connections. It passed concurrent Create reservation contention, atomic conflict rollback, replay, Start deduction, Complete stock posting, batch code allocation, cancellation release, and cross-account UUID collision checks. A deliberately blocked lifecycle transaction demonstrated an actual InnoDB deadlock retry. The snapshot showed the 30.000 kg reservation and no receipt before commit, then 37.000 kg and the corresponding operation UUID after commit. This verification covers server concurrency under the tested fixture. Physical multi-device and Android verification remain pending.
+
+The live Chrome check used a fresh browser profile, a copied SQLite database, and the built Flutter app and Laravel API on the same loopback origin. A separate cross-origin preflight returned HTTP 204. The initial browser automation entered a partial email and stopped at form validation before a request. After correcting input and inspecting the rendered controls, Chrome signed in as Production Staff with HTTP 200 in 3.881 seconds. The authoritative snapshot returned HTTP 200 in 0.411 seconds and server history returned HTTP 200 in 3.613 seconds. The earlier cross-origin sign-in timeout was not reproduced by this same-origin test. App timeouts and authentication settings were preserved.
+
+At 390 px, Chrome showed saved allocation readiness, the accessible server-history view and its empty fixture state, the lifecycle section of Sync Center, and the legacy Pig feed navigation. The verified formulation required 100.000 kg of corn. The stock detail displayed 100.000 kg physical, 40.000 kg reserved, 60.000 kg safe, and a 40.000 kg shortage. Batch submission stayed disabled. The session ended with no horizontal overflow, no runtime exceptions, and no stock-changing requests.
+
+Remaining checks include browser offline restart, reconnect, missing-snapshot recovery, and physical Android SQLite migration, secure-session restoration, interrupted delivery recovery, and account switching. For browser follow-up, use an isolated profile, refresh Production Offline Data, disconnect the fixture, restart the browser in that profile, and check saved formulation and allocation readiness. Reconnect and verify an authoritative refresh. In a disposable fixture, remove only the scoped inventory snapshot and verify that allocation is unverified until a successful download. Use controlled capabilities and a fixture journal to test in-flight operations without engaging operational stock.
+
+### Continuation checkpoint
+
+Phase 5H.7 implementation and automated verification are complete. Standard Create, Start, Finish, Complete, and Cancel remain gated. Authorized conflict reconciliation, physical production policy, and the transition from legacy entry remain rollout requirements. The next implementation checkpoint is **Phase 5H.8.1, Authorized Production Conflict Reconciliation Architecture and Audit Contract**.

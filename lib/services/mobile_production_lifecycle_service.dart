@@ -10,17 +10,21 @@ import '../models/mobile_production_requests.dart';
 import '../models/mobile_production_status.dart';
 import '../models/mobile_production_timestamp.dart';
 import '../models/production_quantities.dart';
+import '../models/provisional_inventory.dart';
 import '../models/submission_token.dart';
 import '../offline/mobile_production_store.dart';
+import 'provisional_inventory_service.dart';
 
 /// Records local production only. The lifecycle API is called by a later phase.
 class MobileProductionLifecycleService {
   MobileProductionLifecycleService({
     required this.store,
+    this.provisionalInventory,
     DateTime Function()? now,
   }) : _now = now ?? DateTime.now;
 
   final MobileProductionStore store;
+  final ProvisionalInventoryService? provisionalInventory;
   final DateTime Function() _now;
 
   static const _refresh = MobileProductionException(
@@ -37,8 +41,9 @@ class MobileProductionLifecycleService {
   );
 
   Future<MobileProductionBatch> createProduction(
-    MobileProductionCreateRequest request,
-  ) async {
+    MobileProductionCreateRequest request, {
+    bool checkAvailableStock = false,
+  }) async {
     final intent = request.intent;
     return store.record(intent.clientBatchUuid, (_, original) async {
       final formula = request.formula;
@@ -111,6 +116,28 @@ class MobileProductionLifecycleService {
       }
       if (cached == null) throw _refresh;
       final snapshot = _snapshot(cached, planned);
+      final allocation = provisionalInventory;
+      if (allocation != null) {
+        final projection = await _projection(allocation);
+        for (final ingredient in snapshot.ingredients) {
+          final available = projection.safeAvailable(ingredient.materialId);
+          if (available == null) throw _unverifiedInventory;
+          if (ingredient.requiredGrams > available) {
+            throw MobileProductionException(
+              'provisional_inventory_insufficient',
+              '${ingredient.materialName} is short by ${formatProductionKg(ingredient.requiredGrams - available)} kg.',
+            );
+          }
+        }
+      } else if (checkAvailableStock &&
+          snapshot.ingredients.any(
+            (item) => item.requiredGrams > item.availableGrams,
+          )) {
+        throw const MobileProductionException(
+          'insufficient_stock',
+          'Downloaded stock is insufficient for this batch.',
+        );
+      }
       return MobileProductionOperation(
         operationUuid: intent.operationUuid,
         clientBatchUuid: intent.clientBatchUuid,
@@ -188,6 +215,43 @@ class MobileProductionLifecycleService {
         'This production action is unavailable in the current batch state.',
       );
     }
+    final allocation = provisionalInventory;
+    if (allocation != null && action == MobileProductionAction.start) {
+      final projection = await _projection(allocation);
+      if (projection.unresolvedBatches.contains(clientBatchUuid)) {
+        throw _unverifiedInventory;
+      }
+      for (final ingredient in batch.formulationSnapshot.ingredients) {
+        final available = projection.safeAvailable(ingredient.materialId);
+        final material = projection.materials[ingredient.materialId];
+        if (available == null ||
+            available < 0 ||
+            (material?.projectedPhysical ?? 0) < ingredient.requiredGrams ||
+            (material?.projectedReserved ?? 0) < ingredient.requiredGrams) {
+          throw _unverifiedInventory;
+        }
+      }
+    }
+    if (allocation != null &&
+        (action == MobileProductionAction.finish ||
+            action == MobileProductionAction.complete)) {
+      final operations = await store.operationsForBatch(clientBatchUuid);
+      final attempted = operations.where(
+        (op) =>
+            op.delivery.attempts > 0 &&
+            op.syncStatus != MobileProductionOperationStatus.applied,
+      );
+      if (attempted.isNotEmpty) {
+        final projection = await _projection(allocation);
+        if (attempted.any(
+          (op) =>
+              projection.operationEvidence[op.operationUuid] ==
+              InventoryInclusion.unknown,
+        )) {
+          throw _unverifiedInventory;
+        }
+      }
+    }
     return MobileProductionOperation(
       operationUuid: newSubmissionToken(),
       clientBatchUuid: batch.clientBatchUuid,
@@ -198,6 +262,27 @@ class MobileProductionLifecycleService {
       immutablePayload: payload(batch),
     );
   });
+
+  static const _unverifiedInventory = MobileProductionException(
+    'provisional_inventory_unverified',
+    'Material availability cannot be verified. Refresh production inventory and review unresolved stock effects.',
+  );
+
+  Future<ProvisionalInventoryProjection> _projection(
+    ProvisionalInventoryService inventory,
+  ) async {
+    final account = inventory.snapshots.accountFor(store.currentUser());
+    if (account == null) throw _accountChanged;
+    try {
+      return await inventory.recover(account);
+    } on FormatException {
+      throw _unverifiedInventory;
+    } on MobileProductionException {
+      rethrow;
+    } catch (_) {
+      throw _unverifiedInventory;
+    }
+  }
 
   Future<FeedFormula?> _verifiedFormula(
     String scope,
@@ -250,16 +335,8 @@ class MobileProductionLifecycleService {
         baseUnit: formula.baseUnit,
         ingredients: formula.items.map((item) {
           final reserved = item.reservedStockKg;
-          final available = item.availableStockKg;
-          final unit = item.unit?.trim().toLowerCase();
-          if (reserved == null ||
-              available == null ||
-              (unit != null &&
-                  unit != 'kg' &&
-                  unit != 'kilogram' &&
-                  unit != 'kilograms')) {
-            throw _refresh;
-          }
+          final available = item.verifiedProductionAvailableKg;
+          if (reserved == null || available == null) throw _refresh;
           return MobileProductionIngredientSnapshot(
             formulaItemId: item.id,
             materialId: item.rawMaterialId,

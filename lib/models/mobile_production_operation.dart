@@ -18,6 +18,8 @@ class MobileProductionDelivery {
     Map<String, Object?>? serverResponse,
     this.conflictCode,
     this.errorMessage,
+    this.errorCode,
+    this.outcomeUncertain = false,
   }) : serverResponse = serverResponse == null
            ? null
            : _frozenObject(serverResponse) {
@@ -42,6 +44,8 @@ class MobileProductionDelivery {
   final Map<String, Object?>? serverResponse;
   final String? conflictCode;
   final String? errorMessage;
+  final String? errorCode;
+  final bool outcomeUncertain;
 
   factory MobileProductionDelivery.fromJson(Map<String, Object?> json) =>
       MobileProductionDelivery(
@@ -54,6 +58,8 @@ class MobileProductionDelivery {
         serverResponse: json['server_response'] as Map<String, Object?>?,
         conflictCode: json['conflict_code'] as String?,
         errorMessage: json['error_message'] as String?,
+        errorCode: json['error_code'] as String?,
+        outcomeUncertain: json['outcome_uncertain'] as bool? ?? false,
       );
 
   Map<String, Object?> toJson() => {
@@ -66,6 +72,8 @@ class MobileProductionDelivery {
     'server_response': serverResponse,
     'conflict_code': conflictCode,
     'error_message': errorMessage,
+    if (errorCode != null) 'error_code': errorCode,
+    if (outcomeUncertain) 'outcome_uncertain': true,
   };
 
   static DateTime? _date(Object? value) =>

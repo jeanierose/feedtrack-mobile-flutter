@@ -13,6 +13,8 @@ class ProductionOfflineProvider extends ChangeNotifier {
   ProductionOfflineProvider({
     required this.prefetch,
     required this.authorize,
+    this.onInventoryRefresh,
+    this.onInventoryCleared,
     DateTime Function()? now,
   }) : _now = now ?? DateTime.now {
     _reads.onProductionCacheChange = _cacheChanged;
@@ -22,6 +24,8 @@ class ProductionOfflineProvider extends ChangeNotifier {
 
   final ProductionPrefetchService prefetch;
   final Future<String?> Function(User owner) authorize;
+  final void Function(User owner, String token)? onInventoryRefresh;
+  final VoidCallback? onInventoryCleared;
   final DateTime Function() _now;
   OfflineReads get _reads => prefetch.reads;
 
@@ -246,6 +250,7 @@ class ProductionOfflineProvider extends ChangeNotifier {
                 failure: _storageFailure,
               ),
       );
+      onInventoryRefresh?.call(owner, token);
     } catch (error) {
       if (!_active(scope, generation)) return;
       final failure = error is ApiException
@@ -311,6 +316,7 @@ class ProductionOfflineProvider extends ChangeNotifier {
   void _snapshotsCleared(String scope) {
     final value = _state;
     if (value?.scope == scope && value != null) {
+      onInventoryCleared?.call();
       _finish(
         value.copyWith(
           status: ProductionOfflineReadinessStatus.stale,

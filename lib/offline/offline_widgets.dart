@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../api/api_client.dart';
 import '../app/feedtrack_ui.dart';
 import '../app/theme.dart';
+import '../models/mobile_production_status.dart';
 import '../providers/production_offline_provider.dart';
 import '../screens/cashier/sale_receipt_dialog.dart';
 import '../screens/orders/order_details.dart';
@@ -13,6 +14,7 @@ import '../services/order_service.dart';
 import '../services/sale_service.dart';
 import '../widgets/production_offline_status_card.dart';
 import 'offline_gateway.dart';
+import 'mobile_production_sync.dart';
 import 'offline_sync.dart';
 
 const pendingSyncText = 'Pending Sync — Not Yet Recorded in FeedTrack';
@@ -88,10 +90,11 @@ String _stamp(BuildContext context, DateTime moment) {
 Future<void> showSyncCenter(BuildContext context, OfflineSync manager) async {
   final scope = manager.reads.scope;
   if (scope == null) return;
+  final generation = manager.reads.generation;
   final productionOffline = context.read<ProductionOfflineProvider?>();
   await showDialog<void>(
     context: context,
-    builder: (_) => _SyncCenter(manager, scope, productionOffline),
+    builder: (_) => _SyncCenter(manager, scope, generation, productionOffline),
   );
 }
 
@@ -231,15 +234,22 @@ class _OfflineSyncBannerState extends State<OfflineSyncBanner> {
 }
 
 class _SyncCenter extends StatelessWidget {
-  const _SyncCenter(this.manager, this.scope, this.productionOffline);
+  const _SyncCenter(
+    this.manager,
+    this.scope,
+    this.generation,
+    this.productionOffline,
+  );
   final OfflineSync manager;
   final String scope;
+  final int generation;
   final ProductionOfflineProvider? productionOffline;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: manager,
-    builder: (context, _) => manager.reads.scope != scope
+    builder: (context, _) =>
+        manager.reads.scope != scope || manager.reads.generation != generation
         ? const FeedTrackDetailDialog(
             title: Text('Session Ended'),
             content: Text('Sign in to see your synchronization queue.'),
@@ -278,6 +288,9 @@ class _SyncCenter extends StatelessWidget {
                     offline: manager.isOffline,
                     scope: scope,
                   ),
+                if (manager.lifecycle case final lifecycle?
+                    when lifecycle.available)
+                  _LifecycleQueue(manager: manager, lifecycle: lifecycle),
                 if (manager.operations.isEmpty)
                   const FeedTrackEmptyState(
                     'There are no local transactions for this account.',
@@ -460,4 +473,140 @@ class _SyncCenter extends StatelessWidget {
           await manager.acceptReview(op, review.expectations);
         }
       });
+}
+
+class _LifecycleQueue extends StatefulWidget {
+  const _LifecycleQueue({required this.manager, required this.lifecycle});
+
+  final OfflineSync manager;
+  final MobileProductionSync lifecycle;
+
+  @override
+  State<_LifecycleQueue> createState() => _LifecycleQueueState();
+}
+
+class _LifecycleQueueState extends State<_LifecycleQueue> {
+  static const _perPage = 8;
+  int _page = 0;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.lifecycle,
+    builder: (context, _) {
+      final sync = widget.lifecycle;
+      final all = sync.operations;
+      final page = all.isEmpty
+          ? 0
+          : _page.clamp(0, (all.length - 1) ~/ _perPage);
+      final running = all
+          .where(
+            (op) =>
+                op.syncStatus == MobileProductionOperationStatus.synchronizing,
+          )
+          .length;
+      final retry = all.where((op) => op.delivery.nextAttempt != null).length;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          Text(
+            'Lifecycle synchronization',
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          Text(
+            '${sync.remaining} outstanding · ${sync.confirmed} confirmed · ${sync.review} require review',
+          ),
+          Text(
+            '$running synchronizing · $retry scheduled retries · ${sync.uncertain} unconfirmed outcomes',
+          ),
+          if (sync.recoveryIssues > 0)
+            Text('${sync.recoveryIssues} journal records require review'),
+          if (sync.error case final error?) Text(error),
+          if (sync.lastInventory case final time?)
+            Text('Production inventory refreshed ${_stamp(context, time)}'),
+          if (sync.lastBusinessConfirmation case final time?)
+            Text('Last lifecycle confirmation ${_stamp(context, time)}'),
+          if (sync.inventoryPending)
+            const Text('The production inventory refresh will be retried.'),
+          for (final op in all.skip(page * _perPage).take(_perPage))
+            FeedTrackRecordCard(
+              title: '${op.sequenceNumber}. ${op.action.apiValue}',
+              subtitle: [
+                ?all
+                    .where(
+                      (item) =>
+                          item.clientBatchUuid == op.clientBatchUuid &&
+                          item.localEvidence != null,
+                    )
+                    .firstOrNull
+                    ?.localEvidence
+                    ?.feedName,
+                'Batch ${op.clientBatchUuid.split('-').first.toUpperCase()}',
+                _stamp(context, op.deviceRecordedAt),
+                if (op.delivery.attempts > 0)
+                  '${op.delivery.attempts} attempts',
+                ?op.delivery.errorMessage,
+              ].join(' · '),
+              statuses: [
+                FeedTrackStatusBadge(
+                  switch (op.syncStatus) {
+                    MobileProductionOperationStatus.applied => 'completed',
+                    MobileProductionOperationStatus.requiresReview => 'review',
+                    MobileProductionOperationStatus.failed => 'failed',
+                    _ => 'pending',
+                  },
+                  displayText: switch (op.syncStatus) {
+                    MobileProductionOperationStatus.applied =>
+                      'Server confirmed',
+                    MobileProductionOperationStatus.requiresReview =>
+                      'Requires review',
+                    MobileProductionOperationStatus.failed => 'Sync failed',
+                    MobileProductionOperationStatus.synchronizing
+                        when sync.busy =>
+                      'Synchronizing',
+                    _ when op.delivery.nextAttempt != null => 'Retry scheduled',
+                    _
+                        when op.delivery.outcomeUncertain ||
+                            op.delivery.attempts > 0 =>
+                      'Outcome unconfirmed',
+                    _ => 'Pending',
+                  },
+                ),
+              ],
+              actions: [
+                if (sync.canRetry(op) && op.delivery.attempts > 0)
+                  TextButton(
+                    onPressed: widget.manager.busy || widget.manager.isOffline
+                        ? null
+                        : () => unawaited(
+                            widget.manager.check(
+                              retryProductionOperation: op.operationUuid,
+                            ),
+                          ),
+                    child: const Text('Retry original operation'),
+                  ),
+              ],
+            ),
+          if (all.length > _perPage)
+            Wrap(
+              spacing: 8,
+              children: [
+                TextButton(
+                  onPressed: page == 0
+                      ? null
+                      : () => setState(() => _page = page - 1),
+                  child: const Text('Previous operations'),
+                ),
+                TextButton(
+                  onPressed: (page + 1) * _perPage >= all.length
+                      ? null
+                      : () => setState(() => _page = page + 1),
+                  child: const Text('Next operations'),
+                ),
+              ],
+            ),
+        ],
+      );
+    },
+  );
 }

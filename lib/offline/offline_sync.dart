@@ -9,6 +9,7 @@ import '../models/submission_token.dart';
 import '../models/user.dart';
 import '../services/api_health_service.dart';
 import 'offline_lock.dart' if (dart.library.js_interop) 'offline_lock_web.dart';
+import 'mobile_production_sync.dart';
 import 'offline_operation.dart';
 import 'offline_reads.dart';
 import 'offline_store.dart';
@@ -25,6 +26,7 @@ class OfflineSync extends ChangeNotifier {
     this.productionHealth,
     this.currentToken,
     this.onProductionRefresh,
+    this.lifecycle,
     this.requireQueuedPreconditions = false,
     DateTime Function()? now,
   }) : _now = now ?? DateTime.now {
@@ -40,6 +42,7 @@ class OfflineSync extends ChangeNotifier {
   final Future<ApiHealthResult> Function()? productionHealth;
   final Future<String?> Function()? currentToken;
   final void Function(User owner, bool force)? onProductionRefresh;
+  final MobileProductionSync? lifecycle;
   final bool requireQueuedPreconditions;
   final _foreground = <String>{};
   final DateTime Function() _now;
@@ -73,6 +76,7 @@ class OfflineSync extends ChangeNotifier {
     if (scope == previous) return;
     _user = user;
     reads.select(user);
+    lifecycle?.select(user);
     _timer?.cancel();
     _probeFailures = 0;
     operations = const [];
@@ -87,6 +91,7 @@ class OfflineSync extends ChangeNotifier {
       }
     }
     if (scope != null) await _reload(scope);
+    await lifecycle?.reload();
   }
 
   Future<void> _reload(String scope) async {
@@ -436,22 +441,27 @@ class OfflineSync extends ChangeNotifier {
     await check(resetProbeFailures: true);
   }
 
-  Future<void> check({bool resetProbeFailures = false}) {
+  Future<void> check({
+    bool resetProbeFailures = false,
+    String? retryProductionOperation,
+  }) {
     if (_disposed || !_networkAvailable) return Future.value();
     if (resetProbeFailures) _probeFailures = 0;
     if (_flight case final active?) return active;
     final generation = reads.generation;
-    return _flight = Future<void>.microtask(_check).whenComplete(() {
-      _flight = null;
-      _notify();
-      _schedule();
-      if (reads.scope != null && generation != reads.generation) {
-        unawaited(check());
-      }
-    });
+    return _flight =
+        Future<void>.microtask(() => _check(retryProductionOperation))
+            .whenComplete(() {
+              _flight = null;
+              _notify();
+              _schedule();
+              if (reads.scope != null && generation != reads.generation) {
+                unawaited(check());
+              }
+            });
   }
 
-  Future<void> _check() async {
+  Future<void> _check(String? retryProductionOperation) async {
     error = null;
     final previousConnection = connection;
     final needsRevalidation = connection != OfflineConnection.online;
@@ -489,9 +499,17 @@ class OfflineSync extends ChangeNotifier {
           connection == OfflineConnection.online &&
           user.role == User.roleProductionStaff &&
           user.isApproved) {
+        await lifecycle?.run(user, retryOperation: retryProductionOperation);
+        if (!_selected(selected, generation) ||
+            !_networkAvailable ||
+            isOffline) {
+          return;
+        }
         onProductionRefresh?.call(
           user,
-          needsRevalidation || previousSync != lastSync,
+          needsRevalidation ||
+              previousSync != lastSync ||
+              (lifecycle?.newlyConfirmed ?? 0) > 0,
         );
       }
     } on TimeoutException {
@@ -823,7 +841,13 @@ class OfflineSync extends ChangeNotifier {
     if (_probeFailures > 0) return;
     if (connection != OfflineConnection.online) return;
     final head = operations.reversed.where((op) => op.isQueued).firstOrNull;
-    final retry = head?.nextAttempt;
+    final legacyRetry = head?.nextAttempt;
+    final lifecycleRetry = lifecycle?.nextAttempt;
+    final retry =
+        lifecycleRetry != null &&
+            (legacyRetry == null || lifecycleRetry.isBefore(legacyRetry))
+        ? lifecycleRetry
+        : legacyRetry;
     if (retry == null) return;
     final next = retry.difference(_now()).inMilliseconds;
     _timer = Timer(Duration(milliseconds: max(250, next)), check);
