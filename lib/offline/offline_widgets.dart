@@ -120,6 +120,7 @@ class OfflineSyncBanner extends StatefulWidget {
 class _OfflineSyncBannerState extends State<OfflineSyncBanner> {
   OfflineSync? _manager;
   DateTime? _observed;
+  int _observedProduction = 0;
   bool _wasOffline = false;
   OfflineConnection? _observedConnection;
 
@@ -131,14 +132,22 @@ class _OfflineSyncBannerState extends State<OfflineSyncBanner> {
       _manager = manager;
       _observedConnection = null;
       _observed = manager?.lastSync;
-      _wasOffline = manager?.reads.offline == true;
-    } else if (manager?.lastSync != null && manager?.lastSync != _observed) {
-      _observed = manager!.lastSync;
+      _observedProduction = manager?.productionConfirmationRevision ?? 0;
+      _wasOffline =
+          manager != null && manager.connection != OfflineConnection.online;
+    } else if (manager != null &&
+        (manager.lastSync != _observed && manager.lastSync != null ||
+            manager.productionConfirmationRevision != _observedProduction)) {
+      _observed = manager.lastSync;
+      _observedProduction = manager.productionConfirmationRevision;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) widget.onSynchronized?.call();
       });
     }
-    if (manager?.reads.offline == true) _wasOffline = true;
+    if (manager?.reads.offline == true ||
+        manager?.connection == OfflineConnection.unavailable) {
+      _wasOffline = true;
+    }
     final connection = manager?.connection;
     if (manager?.reads.scope != null &&
         connection != null &&
@@ -168,6 +177,10 @@ class _OfflineSyncBannerState extends State<OfflineSyncBanner> {
     final (label, icon) = switch (manager.connection) {
       OfflineConnection.checking => ('Checking', Icons.wifi_find),
       OfflineConnection.offline => ('Offline', Icons.cloud_off_outlined),
+      OfflineConnection.unavailable => (
+        'FeedTrack unavailable',
+        Icons.cloud_off_outlined,
+      ),
       OfflineConnection.online => ('Online', Icons.cloud_done_outlined),
     };
     final actionCount = manager.operations
@@ -264,6 +277,8 @@ class _SyncCenter extends StatelessWidget {
                   OfflineConnection.offline =>
                     'Offline - saved data may be out of date',
                   OfflineConnection.checking => 'Checking FeedTrack',
+                  OfflineConnection.unavailable =>
+                    'FeedTrack is unavailable. Check and sync to retry.',
                 }),
                 Text(
                   '${manager.pendingCount} pending - ${manager.failedCount} failed - ${manager.reviewCount} require review',

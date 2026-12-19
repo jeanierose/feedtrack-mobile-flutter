@@ -2,7 +2,7 @@ import '../models/user.dart';
 import '../models/cashier_amounts.dart';
 import 'offline_store.dart';
 
-enum OfflineConnection { checking, offline, online }
+enum OfflineConnection { checking, offline, unavailable, online }
 
 enum OfflineStatus { pending, synchronizing, synced, failed, requiresReview }
 

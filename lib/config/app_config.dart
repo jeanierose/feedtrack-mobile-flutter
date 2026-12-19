@@ -4,6 +4,11 @@ class AppConfig {
     defaultValue: 'http://127.0.0.1:8000/api',
   );
 
+  static final String requestBaseUrl = apiBaseUrl.trim().replaceFirst(
+    RegExp(r'/+$'),
+    '',
+  );
+
   static bool isValidApiBaseUrl(String address) {
     final uri = Uri.tryParse(address);
     return uri != null &&

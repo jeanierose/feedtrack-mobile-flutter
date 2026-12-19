@@ -1,0 +1,3949 @@
+FEEDTRACK CONNECTION AND OFFLINE READINESS
+
+========================================
+FILE: lib/api/api_client.dart
+========================================
+import 'package:dio/dio.dart';
+
+import '../config/app_config.dart';
+import '../offline/offline_reads.dart';
+import '../services/storage_service.dart';
+import 'api_exception.dart';
+
+class ApiClient {
+  late final Dio dio;
+  static OfflineReads? offlineReads;
+  static void Function(String? message)? sessionExpired;
+
+  Future<T> getValidated<T>(
+    String endpoint,
+    T Function(Object?) parse, {
+    Map<String, dynamic>? queryParameters,
+  }) async {
+    final response = await dio.get<Object?>(
+      endpoint,
+      queryParameters: queryParameters,
+    );
+    final result = parse(response.data);
+    final options = response.requestOptions;
+    final reads = offlineReads;
+    final owner = options.extra['cacheScope'] as String?;
+    final key = options.extra['cacheKey'] as String?;
+    var persisted = false;
+    if (reads != null &&
+        owner != null &&
+        key != null &&
+        response.extra['fromOfflineCache'] != true &&
+        reads.generation == options.extra['accountGeneration'] &&
+        reads.scope == owner) {
+      persisted = await reads.remember(owner, key, response.data);
+      if (reads.generation != options.extra['accountGeneration']) {
+        throw _sessionChanged(options);
+      }
+    }
+    if (OfflineReads.requireVerifiedWrite && !persisted) {
+      throw const ApiException(
+        'Production data could not be verified in local storage.',
+        code: 'cache_write_failed',
+      );
+    }
+    return result;
+  }
+
+  DioException _sessionChanged(RequestOptions options) => DioException(
+    requestOptions: options,
+    error: const ApiException(
+      'The active FeedTrack account changed.',
+      statusCode: 401,
+    ),
+  );
+
+  ApiClient({
+    StorageService? storageService,
+    void Function(String? message)? onUnauthorized,
+    Duration sessionStorageTimeout = const Duration(seconds: 5),
+    Duration requestTimeout = const Duration(seconds: 15),
+  }) {
+    final tokenStorage = storageService ?? StorageService();
+    final url = AppConfig.apiBaseUrl.trim();
+
+    dio = Dio(
+      BaseOptions(
+        baseUrl: AppConfig.isValidApiBaseUrl(url) ? url : '',
+
+        connectTimeout: requestTimeout,
+        receiveTimeout: requestTimeout,
+        sendTimeout: requestTimeout,
+
+        headers: {
+          'Accept': 'application/json',
+          'Content-Type': 'application/json',
+        },
+      ),
+    );
+
+    dio.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (options, handler) async {
+          if (!AppConfig.isValidApiBaseUrl(options.baseUrl)) {
+            handler.reject(
+              DioException(
+                requestOptions: options,
+                error: const ApiException(
+                  'The FeedTrack API address is invalid. Configure a server URL ending in /api.',
+                ),
+              ),
+            );
+            return;
+          }
+
+          if (options.extra['anonymous'] == true) {
+            options.headers.remove('Authorization');
+            if (options.method == 'GET' || options.method == 'HEAD') {
+              options.headers.remove(Headers.contentTypeHeader);
+            }
+            handler.next(options);
+            return;
+          }
+          final reads = offlineReads;
+          final generation = reads?.generation;
+          options.extra['accountGeneration'] = generation;
+          options.extra['liveOnly'] = OfflineReads.liveOnly;
+          final scope = reads?.scope;
+          final key = reads?.cacheKey(options);
+          final String? token;
+          try {
+            token = await tokenStorage.getToken().timeout(
+              sessionStorageTimeout,
+            );
+          } catch (_) {
+            handler.reject(
+              DioException(
+                requestOptions: options,
+                error: const ApiException(
+                  'Unable to read your saved session. Refresh and sign in again.',
+                ),
+              ),
+            );
+            return;
+          }
+
+          final pinned = OfflineReads.pinnedToken;
+          if (reads?.generation != generation ||
+              (pinned != null && pinned != token)) {
+            handler.reject(_sessionChanged(options));
+            return;
+          }
+          options.extra['sessionToken'] = token;
+          if (token != null && token.isNotEmpty) {
+            options.headers['Authorization'] = 'Bearer $token';
+          }
+          if (reads != null &&
+              scope != null &&
+              key != null &&
+              token?.isNotEmpty == true) {
+            options.extra['cacheScope'] = scope;
+            options.extra['cacheKey'] = key;
+            if (reads.offline && !OfflineReads.liveOnly) {
+              final cached = await reads.cached(options, key, scope);
+              if (reads.generation != generation) {
+                handler.reject(_sessionChanged(options));
+                return;
+              }
+              if (cached != null && reads.offline) {
+                handler.resolve(cached);
+                return;
+              }
+              if (reads.offline) {
+                // A fresh read can succeed before the next connectivity event.
+                const deadline = Duration(seconds: 5);
+                options.connectTimeout = deadline;
+                options.sendTimeout = deadline;
+                options.receiveTimeout = deadline;
+                options.extra['offlineCacheMiss'] = true;
+              }
+            }
+          }
+
+          handler.next(options);
+        },
+        onResponse: (response, handler) {
+          final reads = offlineReads;
+          final extra = response.requestOptions.extra;
+          if (extra['anonymous'] == true) {
+            handler.next(response);
+            return;
+          }
+          if (reads != null && reads.generation != extra['accountGeneration']) {
+            handler.reject(_sessionChanged(response.requestOptions));
+            return;
+          }
+          handler.next(response);
+        },
+        onError: (error, handler) async {
+          final reads = offlineReads;
+          final extra = error.requestOptions.extra;
+          if (error.response == null &&
+              OfflineReads.transportError(error) &&
+              reads?.networkAvailable == false) {
+            extra['deviceOffline'] = true;
+          }
+          if (extra['anonymous'] == true) {
+            handler.next(error);
+            return;
+          }
+          if (reads != null && reads.generation != extra['accountGeneration']) {
+            handler.next(_sessionChanged(error.requestOptions));
+            return;
+          }
+          final status = error.response?.statusCode;
+          final rejectedAccount =
+              status == 403 &&
+              ApiException.fromDio(error).code == 'account_ineligible';
+          if (status == 401 || rejectedAccount) {
+            try {
+              final current = await tokenStorage.getToken().timeout(
+                sessionStorageTimeout,
+              );
+              if (current != null && current == extra['sessionToken']) {
+                final message = rejectedAccount
+                    ? ApiException.fromDio(error).message
+                    : null;
+                try {
+                  await tokenStorage.clearAll().timeout(sessionStorageTimeout);
+                } finally {
+                  onUnauthorized?.call(message);
+                  sessionExpired?.call(message);
+                }
+              }
+            } catch (_) {
+              // The service still receives the authorization failure.
+            }
+          } else if (reads != null &&
+              OfflineReads.transportError(error) &&
+              extra['liveOnly'] != true) {
+            reads.onTransportFailure?.call();
+            final owner = extra['cacheScope'] as String?;
+            final key = extra['cacheKey'] as String?;
+            if (owner != null && key != null) {
+              final cached = await reads.cached(
+                error.requestOptions,
+                key,
+                owner,
+              );
+              if (cached != null &&
+                  reads.generation == extra['accountGeneration']) {
+                handler.resolve(cached);
+                return;
+              }
+              if (extra['offlineCacheMiss'] == true) {
+                handler.next(
+                  DioException(
+                    requestOptions: error.requestOptions,
+                    response: error.response,
+                    error: const ApiException(
+                      'Offline. No saved copy is available on this device.',
+                      transportFailure: true,
+                    ),
+                  ),
+                );
+                return;
+              }
+            }
+          }
+          handler.next(error);
+        },
+      ),
+    );
+  }
+}
+
+========================================
+FILE: lib/api/api_exception.dart
+========================================
+import 'package:dio/dio.dart';
+
+import '../offline/offline_reads.dart';
+
+class ApiException implements Exception {
+  final String message;
+  final int? statusCode;
+
+  final String? code;
+  final bool transportFailure;
+  final Duration? retryAfter;
+  final Map<String, List<String>> validationErrors;
+
+  static const invalidResponse = ApiException(
+    'The FeedTrack server returned an invalid response. Please try again.',
+  );
+
+  const ApiException(
+    this.message, {
+    this.statusCode,
+    this.code,
+    this.transportFailure = false,
+    this.retryAfter,
+    this.validationErrors = const {},
+  });
+
+  factory ApiException.fromDio(DioException error) {
+    if (error.error case final ApiException failure) return failure;
+    final statusCode = error.response?.statusCode;
+    final retrySeconds = int.tryParse(
+      error.response?.headers.value('retry-after') ?? '',
+    );
+    final retryAfter = retrySeconds != null && retrySeconds >= 0
+        ? Duration(seconds: retrySeconds.clamp(0, 86400))
+        : null;
+    if (statusCode != null && statusCode >= 500) {
+      return ApiException(
+        _fallbackMessage(error, statusCode),
+        statusCode: statusCode,
+        transportFailure: true,
+        retryAfter: retryAfter,
+      );
+    }
+    if (statusCode == null &&
+        (error.error is FormatException || error.error is TypeError)) {
+      return invalidResponse;
+    }
+    if (statusCode == null &&
+        error.requestOptions.extra['deviceOffline'] == true) {
+      return const ApiException(
+        'No network connection. Reconnect and try again.',
+        transportFailure: true,
+      );
+    }
+    final data = error.response?.data;
+    final code = data is Map ? data['code']?.toString() : null;
+    final errors = _validationErrors(data);
+    final validationMessage = errors.isEmpty ? null : errors.values.first.first;
+    final responseMessage = _responseMessage(data);
+
+    if (validationMessage != null) {
+      return ApiException(
+        validationMessage,
+        statusCode: statusCode,
+        code: code,
+        validationErrors: errors,
+        retryAfter: retryAfter,
+      );
+    }
+
+    if (responseMessage != null) {
+      return ApiException(
+        responseMessage,
+        statusCode: statusCode,
+        code: code,
+        retryAfter: retryAfter,
+      );
+    }
+
+    return ApiException(
+      _fallbackMessage(error, statusCode),
+      statusCode: statusCode,
+      code: code,
+      transportFailure: OfflineReads.transportError(error),
+      retryAfter: retryAfter,
+    );
+  }
+
+  static Map<String, List<String>> _validationErrors(Object? data) {
+    final errors = data is Map ? data['errors'] : null;
+    if (errors is! Map) return const {};
+    final result = <String, List<String>>{};
+    for (final entry in errors.entries) {
+      final key = entry.key;
+      if (key is! String) continue;
+      final values = entry.value is List ? entry.value as List : [entry.value];
+      final messages = values
+          .whereType<String>()
+          .where((value) => value.trim().isNotEmpty && !_looksLikeHtml(value))
+          .toList(growable: false);
+      if (messages.isNotEmpty) result[key] = messages;
+    }
+    return result;
+  }
+
+  static String? _responseMessage(Object? data) {
+    if (data is Map) {
+      final message = data['message'];
+      if (message is! String || message.trim().isEmpty) {
+        return null;
+      }
+
+      if (_looksLikeHtml(message)) {
+        return null;
+      }
+
+      return message;
+    }
+
+    return null;
+  }
+
+  static bool _looksLikeHtml(String value) {
+    final trimmed = value.trimLeft().toLowerCase();
+    return trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html');
+  }
+
+  static String _fallbackMessage(DioException error, int? statusCode) {
+    switch (error.type) {
+      case DioExceptionType.connectionTimeout:
+      case DioExceptionType.receiveTimeout:
+      case DioExceptionType.sendTimeout:
+      case DioExceptionType.transformTimeout:
+        return 'The request timed out.';
+      case DioExceptionType.connectionError:
+        return 'Cannot reach the FeedTrack API. Check the server and try again.';
+      case DioExceptionType.badResponse:
+        if (statusCode == 401) {
+          return 'Your session has expired. Please sign in again.';
+        }
+        if (statusCode == 403) {
+          return 'You are not allowed to access this FeedTrack mobile resource.';
+        }
+        if (statusCode == 404) {
+          return 'The requested record or API endpoint was not found.';
+        }
+        if (statusCode == 408) {
+          return 'The request timed out. Please try again.';
+        }
+        if (statusCode == 409) {
+          return 'This record has changed. Refresh and try again.';
+        }
+        if (statusCode == 422) {
+          return 'Please check the submitted information.';
+        }
+        if (statusCode == 429) {
+          return 'Too many requests. Wait a moment and try again.';
+        }
+        if (statusCode != null && statusCode >= 500) {
+          return 'FeedTrack server error. Please try again later.';
+        }
+        return 'The API request failed.';
+      case DioExceptionType.cancel:
+        return 'The request was cancelled.';
+      case DioExceptionType.badCertificate:
+        return 'Unable to verify the FeedTrack server certificate.';
+      case DioExceptionType.unknown:
+        return 'The FeedTrack request could not be completed. Please try again.';
+    }
+  }
+
+  @override
+  String toString() => message;
+}
+
+========================================
+FILE: lib/services/api_health_service.dart
+========================================
+import 'dart:async';
+
+import 'package:dio/dio.dart';
+
+import '../api/api_client.dart';
+import '../api/api_exception.dart';
+
+class ApiHealthResult {
+  final bool isConnected;
+  final bool isUnreachable;
+  final String message;
+
+  const ApiHealthResult._({
+    required this.isConnected,
+    required this.message,
+    this.isUnreachable = false,
+  });
+
+  const ApiHealthResult.connected()
+    : this._(isConnected: true, message: 'Connected to FeedTrack API.');
+
+  const ApiHealthResult.failed(String message)
+    : this._(isConnected: false, message: message);
+
+  const ApiHealthResult.unreachable(String message)
+    : this._(isConnected: false, isUnreachable: true, message: message);
+}
+
+class ApiHealthService {
+  static const String expectedMessage = 'FeedTrack API connected';
+  static const _invalidResponse = ApiHealthResult.failed(
+    'The server responded, but the API response was invalid.',
+  );
+
+  final ApiClient apiClient;
+
+  ApiHealthService({ApiClient? apiClient})
+    : apiClient = apiClient ?? ApiClient();
+
+  Future<ApiHealthResult>? _flight;
+
+  Future<ApiHealthResult> check() =>
+      _flight ??= _check().whenComplete(() => _flight = null);
+
+  Future<ApiHealthResult> _check() async {
+    final cancel = CancelToken();
+    final timer = Timer(
+      const Duration(seconds: 10),
+      () => cancel.cancel('Health check timed out.'),
+    );
+    try {
+      final response = await apiClient.dio.get<Object?>(
+        '/test',
+        cancelToken: cancel,
+        options: Options(extra: {'anonymous': true}),
+      );
+      final data = response.data;
+      if (data is Map<String, dynamic> && data['message'] == expectedMessage) {
+        return const ApiHealthResult.connected();
+      }
+
+      return _invalidResponse;
+    } on DioException catch (error) {
+      if (error.error is FormatException) {
+        return _invalidResponse;
+      }
+      final message = ApiException.fromDio(error).message;
+      if (error.requestOptions.extra['deviceOffline'] == true) {
+        return ApiHealthResult.unreachable(message);
+      }
+      if (error.response == null &&
+          error.type == DioExceptionType.connectionError) {
+        return ApiHealthResult.unreachable(message);
+      }
+      if (cancel.isCancelled ||
+          error.type == DioExceptionType.receiveTimeout ||
+          error.type == DioExceptionType.connectionTimeout ||
+          error.type == DioExceptionType.sendTimeout) {
+        return const ApiHealthResult.failed(
+          'FeedTrack did not answer the availability check in time. Try saving again.',
+        );
+      }
+      return ApiHealthResult.failed(message);
+    } on FormatException {
+      return _invalidResponse;
+    } finally {
+      timer.cancel();
+    }
+  }
+}
+
+========================================
+FILE: lib/offline/offline_reads.dart
+========================================
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:dio/dio.dart';
+
+import '../api/api_response.dart';
+import '../config/app_config.dart';
+import '../models/feed_formula.dart';
+import '../models/feed_product.dart';
+import '../models/user.dart';
+import 'offline_store.dart';
+
+class OfflineReads {
+  OfflineReads(this.store);
+
+  final OfflineStore store;
+  String? scope;
+  int generation = 0;
+  bool offline = false;
+  bool? networkAvailable;
+  DateTime? lastCachedRead;
+  DateTime? lastValidatedSnapshot;
+  bool cacheWriteFailed = false;
+  void Function()? onTransportFailure;
+  void Function()? onCacheRead;
+  void Function(String scope, bool saved)? onProductionCacheChange;
+  Future<bool> Function(int feedId, int formulaId, String revision)?
+  verifyOfflineProduction;
+  final _formulationAuthority = <String, Object?>{};
+
+  static const _liveKey = #feedtrackLive;
+  static const _sessionKey = #feedtrackPinnedToken;
+  static const _verifiedWritesKey = #feedtrackVerifyProductionCache;
+  static final _formulaPath = RegExp(r'^/feed-formulas/(\d+)(/options)?$');
+  static final _formulaOptionsPath = RegExp(r'/feed-formulas/\d+/options$');
+
+  static bool get liveOnly => Zone.current[_liveKey] == true;
+  static String? get pinnedToken => Zone.current[_sessionKey] as String?;
+  static bool get requireVerifiedWrite =>
+      Zone.current[_verifiedWritesKey] == true;
+
+  static Future<T> live<T>(Future<T> Function() action, {String? token}) =>
+      runZoned(action, zoneValues: {_liveKey: true, _sessionKey: ?token});
+
+  static Future<T> verifyWrites<T>(Future<T> Function() action) =>
+      runZoned(action, zoneValues: {_verifiedWritesKey: true});
+
+  static String scopeFor(User user) =>
+      '${AppConfig.apiBaseUrl}/${user.role}/${user.id}';
+
+  void select(User? user) {
+    final selected = user == null ? null : scopeFor(user);
+    if (scope == selected) return;
+    scope = selected;
+    lastCachedRead = null;
+    lastValidatedSnapshot = null;
+    cacheWriteFailed = false;
+    _formulationAuthority.clear();
+    generation++;
+  }
+
+  String? cacheKey(RequestOptions request) {
+    if (request.method != 'GET' || scope == null) return null;
+    final endpoint = request.path;
+    if (!RegExp(
+      r'^/(feeds|feed-products|customer/catalog|inventory|alerts/critical-inventory|orders(/\d+)?|production-batches|sales(/\d+)?|service-requests|feed-formulas/\d+(/options)?|dashboard/(cashier-summary|production-summary))$',
+    ).hasMatch(endpoint)) {
+      return null;
+    }
+    return request.uri.toString();
+  }
+
+  Future<Response<dynamic>?> cached(
+    RequestOptions request,
+    String key,
+    String owner, {
+    bool announce = true,
+  }) async {
+    final readingGeneration = generation;
+    try {
+      final cached =
+          await store.snapshot(owner, key) ??
+          await _cachedReceipt(owner, request);
+      if (cached == null || scope != owner || generation != readingGeneration) {
+        return null;
+      }
+      if (!announce &&
+          request.path == '/feeds' &&
+          jsonEncode(await _authority(owner, request.uri)) !=
+              jsonEncode(cached.data)) {
+        return null;
+      }
+      if (!await _validateCachedFormulation(request, owner, cached) ||
+          scope != owner ||
+          generation != readingGeneration) {
+        return null;
+      }
+      if (announce) {
+        lastCachedRead = cached.cachedAt;
+        onCacheRead?.call();
+      }
+      return Response<dynamic>(
+        requestOptions: request,
+        data: cached.data,
+        statusCode: 200,
+        extra: {'fromOfflineCache': true},
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Uri _relatedUri(RequestOptions request, String endpoint) {
+    final uri = request.uri;
+    final prefix = uri.path.substring(0, uri.path.length - request.path.length);
+    return Uri(
+      scheme: uri.scheme,
+      host: uri.host,
+      port: uri.hasPort ? uri.port : null,
+      path: '$prefix$endpoint',
+    );
+  }
+
+  Future<Object?> _authority(String owner, Uri uri) async {
+    final key = uri.toString();
+    // A newly validated server response remains authoritative during this
+    // session even if local storage failed to save it.
+    final current = _formulationAuthority[key];
+    if (current != null) return current;
+    final evidence = await store.readProductionAuthority(owner, key);
+    return evidence?['data'] ?? (await store.snapshot(owner, key))?.data;
+  }
+
+  Future<bool> _validateCachedFormulation(
+    RequestOptions request,
+    String owner,
+    CachedResponse cached,
+  ) async {
+    final match = _formulaPath.firstMatch(request.path);
+    if (match == null) return true;
+    final feedId = int.parse(match[1]!);
+    final catalog = await _authority(owner, _relatedUri(request, '/feeds'));
+    if (catalog != null &&
+        !ApiResponse.decodeList(
+          catalog,
+          FeedProduct.fromJson,
+        ).any((feed) => feed.id == feedId)) {
+      return false;
+    }
+    final optionsUri = _relatedUri(request, '/feed-formulas/$feedId/options');
+    final authority = await _authority(owner, optionsUri);
+    if (authority == null) return false;
+    final savedOptions = match[2] != null
+        ? cached
+        : await store.snapshot(owner, optionsUri.toString());
+    if (savedOptions == null ||
+        jsonEncode(savedOptions.data) != jsonEncode(authority)) {
+      return false;
+    }
+    final options = ApiResponse.decodeList(
+      authority,
+      FeedFormulaOption.fromJson,
+    );
+    if (options.any((option) => option.id <= 0 || option.baseQuantityKg <= 0) ||
+        options.map((option) => option.id).toSet().length != options.length) {
+      return false;
+    }
+
+    if (match[2] != null) {
+      return true;
+    }
+    final formula = FeedFormula.fromJson(
+      ApiResponse.readDataObject(cached.data),
+    );
+    final requestedId = request.queryParameters['formula_id'];
+    if (formula.feedId != feedId ||
+        formula.id <= 0 ||
+        formula.version == null ||
+        (requestedId != null &&
+            int.tryParse(requestedId.toString()) != formula.id) ||
+        formula.items.isEmpty ||
+        formula.items.any(
+          (item) => item.rawMaterialId <= 0 || item.referenceKg <= 0,
+        ) ||
+        formula.items.map((item) => item.rawMaterialId).toSet().length !=
+            formula.items.length) {
+      return false;
+    }
+    return options.any(formula.matchesOption);
+  }
+
+  Future<CachedResponse?> _cachedReceipt(
+    String owner,
+    RequestOptions request,
+  ) async {
+    final saleId = RegExp(r'^/sales/(\d+)$').firstMatch(request.path)?.group(1);
+    if (saleId == null) return null;
+    final list = await store.snapshot(
+      owner,
+      request.uri
+          .replace(
+            path: request.uri.path.substring(
+              0,
+              request.uri.path.lastIndexOf('/'),
+            ),
+          )
+          .toString(),
+    );
+    final body = list?.data;
+    if (body is! Map || body['data'] is! List) return null;
+    for (final receipt in (body['data'] as List).whereType<Map>()) {
+      if (receipt['id'].toString() == saleId) {
+        return (
+          data: {'success': true, 'data': receipt},
+          cachedAt: list!.cachedAt,
+        );
+      }
+    }
+    return null;
+  }
+
+  Future<bool> remember(String owner, String key, Object? data) async {
+    final savingGeneration = generation;
+    final path = Uri.tryParse(key)?.path ?? '';
+    final authoritative =
+        path.endsWith('/feeds') || _formulaOptionsPath.hasMatch(path);
+    final production =
+        authoritative ||
+        path.endsWith('/inventory') ||
+        RegExp(r'/feed-formulas/\d+$').hasMatch(path);
+    if (scope == owner && authoritative) {
+      _formulationAuthority[key] = data;
+    }
+    var saved = false;
+    try {
+      await store.cache(owner, key, data);
+      saved =
+          (!requireVerifiedWrite && !authoritative) ||
+          jsonEncode((await store.snapshot(owner, key))?.data) ==
+              jsonEncode(data);
+      if (saved &&
+          authoritative &&
+          await store.readProductionAuthority(owner, key) != null) {
+        await store.clearProductionAuthority(owner, key);
+      }
+    } catch (_) {
+      saved = false;
+    }
+    if (!saved &&
+        authoritative &&
+        generation == savingGeneration &&
+        scope == owner) {
+      onProductionCacheChange?.call(owner, false);
+      try {
+        await store.saveProductionAuthority(owner, key, data);
+      } catch (_) {
+        // The active session still holds the validated evidence.
+      }
+    }
+    if (generation == savingGeneration && scope == owner) {
+      if (saved) lastValidatedSnapshot = DateTime.now();
+      cacheWriteFailed = !saved;
+      if (production && (saved || !authoritative)) {
+        onProductionCacheChange?.call(owner, saved);
+      }
+      onCacheRead?.call();
+    }
+    return saved && generation == savingGeneration && scope == owner;
+  }
+
+  static bool transportError(DioException error) {
+    final status = error.response?.statusCode;
+    if (status != null) return status >= 500 || status == 408;
+    return switch (error.type) {
+      DioExceptionType.connectionTimeout ||
+      DioExceptionType.sendTimeout ||
+      DioExceptionType.receiveTimeout ||
+      DioExceptionType.connectionError => true,
+      _ => false,
+    };
+  }
+}
+
+========================================
+FILE: lib/offline/offline_sync.dart
+========================================
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+
+import '../api/api_exception.dart';
+import '../models/submission_token.dart';
+import '../models/user.dart';
+import '../services/api_health_service.dart';
+import 'offline_lock.dart' if (dart.library.js_interop) 'offline_lock_web.dart';
+import 'mobile_production_sync.dart';
+import 'offline_operation.dart';
+import 'offline_reads.dart';
+import 'offline_store.dart';
+
+export 'offline_operation.dart';
+
+class OfflineSync extends ChangeNotifier {
+  OfflineSync({
+    required this.reads,
+    required this.reachable,
+    required this.authorize,
+    required this.send,
+    this.refresh,
+    this.productionHealth,
+    this.currentToken,
+    this.onProductionRefresh,
+    this.lifecycle,
+    this.requireQueuedPreconditions = false,
+    this.allowNewLegacyProduction = true,
+    DateTime Function()? now,
+  }) : _now = now ?? DateTime.now {
+    reads.onTransportFailure = _transportLost;
+    reads.onCacheRead = _notify;
+  }
+
+  final OfflineReads reads;
+  final Future<bool> Function() reachable;
+  final Future<String?> Function(User) authorize;
+  final Future<SyncReceipt> Function(OfflineOperation) send;
+  final Future<void> Function(OfflineOperation)? refresh;
+  final Future<ApiHealthResult> Function()? productionHealth;
+  final Future<String?> Function()? currentToken;
+  final void Function(User owner, bool force)? onProductionRefresh;
+  final MobileProductionSync? lifecycle;
+  final bool requireQueuedPreconditions;
+  final bool allowNewLegacyProduction;
+  final _foreground = <String>{};
+  final DateTime Function() _now;
+  OfflineStore get _store => reads.store;
+
+  static const _maxAttempts = 5;
+  User? _user;
+  Future<void>? _flight;
+  Timer? _timer;
+  bool _disposed = false;
+  bool _networkAvailable = true;
+  int _probeFailures = 0;
+
+  OfflineConnection connection = OfflineConnection.checking;
+  List<OfflineOperation> operations = const [];
+  DateTime? lastSync;
+  String? error;
+  bool get busy => _flight != null;
+  bool get isOffline => connection == OfflineConnection.offline;
+  int get pendingCount => operations.where((op) => op.isQueued).length;
+  int get failedCount =>
+      operations.where((op) => op.status == OfflineStatus.failed).length;
+  int get reviewCount => operations
+      .where((op) => op.status == OfflineStatus.requiresReview)
+      .length;
+
+  Future<void> select(User? user) async {
+    if (user?.isApproved != true || user?.isMobileRole != true) user = null;
+    final previous = reads.scope;
+    final scope = user == null ? null : OfflineReads.scopeFor(user);
+    if (scope == previous) return;
+    _user = user;
+    reads.select(user);
+    lifecycle?.select(user);
+    _timer?.cancel();
+    _probeFailures = 0;
+    operations = const [];
+    lastSync = null;
+    error = null;
+    _notify();
+    if (previous != null) {
+      try {
+        await _store.clearSnapshots(previous);
+      } catch (_) {
+        // The prior account remains isolated even when storage cannot be cleared.
+      }
+    }
+    if (scope != null) await _reload(scope);
+    await lifecycle?.reload();
+  }
+
+  Future<void> _reload(String scope) async {
+    try {
+      final local = await _store.operations(scope);
+      final latest = await _store.lastSync(scope);
+      if (reads.scope != scope || _disposed) return;
+      operations =
+          _decodeOperations(local)
+              .where((entry) => !_foreground.contains(entry.id))
+              .toList()
+            ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+      lastSync = latest;
+      _notify();
+    } catch (_) {
+      if (reads.scope == scope) {
+        error = 'FeedTrack could not read local synchronization data.';
+        _notify();
+      }
+    }
+  }
+
+  Future<OfflineOperation> submit(OfflineKind kind, Json payload) async {
+    if (kind == OfflineKind.batch) return submitProduction(payload);
+    final scope = _requireScope();
+    final generation = reads.generation;
+    if (_user?.role != kind.role || _user?.isApproved != true) {
+      throw StateError('The active account cannot submit this transaction.');
+    }
+    final token = payload['submission_token'] ?? newSubmissionToken();
+    final savedPayload = (jsonDecode(
+      jsonEncode({...payload, 'submission_token': token}),
+    ) as Map).cast<String, Object?>();
+    late OfflineOperation op;
+    await withOfflineLock(scope, () async {
+      if (!_selected(scope, generation)) throw _accountChanged;
+      final existing = _findSubmission(
+        _decodeOperations(await _store.operations(scope)),
+        kind,
+        token,
+        savedPayload,
+      );
+      if (!_selected(scope, generation)) throw _accountChanged;
+      if (existing != null) {
+        op = existing;
+        return;
+      }
+      op = OfflineOperation(
+        id: newSubmissionToken(),
+        kind: kind,
+        payload: savedPayload,
+        createdAt: _now(),
+      );
+      await _save(scope, op);
+    });
+    if (_selected(scope, generation) && op.isQueued && !isOffline) {
+      await check();
+      if (_selected(scope, generation) &&
+          connection == OfflineConnection.online &&
+          (await _store.operation(scope, op.id))?['attempts'] == 0 &&
+          (await _store.operation(scope, op.id))?['status'] ==
+              OfflineStatus.pending.name) {
+        await check();
+      }
+    }
+    if (!_selected(scope, generation)) throw _accountChanged;
+    return OfflineOperation.fromJson(
+      (await _store.operation(scope, op.id)) ?? op.toJson(),
+    );
+  }
+
+  static const _accountChanged = ApiException(
+    'The active account changed.',
+    statusCode: 401,
+  );
+
+  bool _selected(String scope, int generation) =>
+      !_disposed && reads.scope == scope && reads.generation == generation;
+
+  List<OfflineOperation> _decodeOperations(List<Json> rows) {
+    final result = <OfflineOperation>[];
+    for (final row in rows) {
+      try {
+        final op = OfflineOperation.fromJson(row);
+        result.add(
+          op.supported
+              ? op
+              : op.change(
+                  OfflineStatus.requiresReview,
+                  errorCode: 'unsupported_payload',
+                  error: 'This draft uses an unsupported version. It was not submitted.',
+                ),
+        );
+      } catch (_) {
+        error = 'Some saved queue records could not be read and were not submitted.';
+      }
+    }
+    return result;
+  }
+
+  OfflineOperation? _findSubmission(
+    List<OfflineOperation> operations,
+    OfflineKind kind,
+    Object key,
+    Json payload,
+  ) {
+    for (final existing in operations.where((entry) => entry.kind == kind)) {
+      if (existing.priorPayloads.any(
+        (body) => body['submission_token'] == key,
+      )) {
+        throw const ApiException(
+          'This submission has already been superseded by a reviewed draft.',
+          statusCode: 409,
+        );
+      }
+      if (existing.payload['submission_token'] == key) {
+        if (jsonEncode(_canonical(existing.payload)) !=
+            jsonEncode(_canonical(payload))) {
+          throw const ApiException(
+            'This submission key is already in use for different details.',
+            statusCode: 409,
+          );
+        }
+        return existing;
+      }
+    }
+    return null;
+  }
+
+  static Object? _canonical(Object? value) => switch (value) {
+    Map() => {
+      for (final key in value.keys.cast<String>().toList()..sort())
+        key: _canonical(value[key]),
+    },
+    List() => value.map(_canonical).toList(),
+    _ => value,
+  };
+
+  bool _hasPreconditions(OfflineOperation operation) =>
+      switch (operation.kind) {
+        OfflineKind.batch =>
+          (operation.lastAttempt != null &&
+                  operation.payload['actual_output_kg'] == null) ||
+              (operation.payload['formula_version'] is String &&
+                  RegExp(
+                    r'^[a-f0-9]{64}$',
+                  ).hasMatch(operation.payload['formula_version'] as String)),
+        OfflineKind.sale || OfflineKind.customerOrder =>
+          operation.payload['offline_expectations'] is Map,
+        OfflineKind.serviceRequest => true,
+      };
+
+  String _productionLock(String scope, Object? key) => '$scope/production/$key';
+
+  Future<OfflineOperation> submitProduction(
+    Json payload, {
+    bool requireFormulaVersionForDraft = false,
+  }) async {
+    final scope = _requireScope();
+    final generation = reads.generation;
+    final owner = _user;
+    if (owner?.role != OfflineKind.batch.role || owner?.isApproved != true) {
+      throw const ApiException(
+        'This account cannot record production.',
+        statusCode: 403,
+      );
+    }
+
+    final key = payload['submission_token'] ?? newSubmissionToken();
+    final body = (jsonDecode(
+      jsonEncode({...payload, 'submission_token': key}),
+    ) as Map).cast<String, Object?>();
+    late OfflineOperation result;
+    await withOfflineLock(_productionLock(scope, key), () async {
+      if (!_selected(scope, generation)) throw _accountChanged;
+      final existing = _findSubmission(
+        _decodeOperations(await _store.operations(scope)),
+        OfflineKind.batch,
+        key,
+        body,
+      );
+      if (!_selected(scope, generation)) throw _accountChanged;
+      if (existing == null && !allowNewLegacyProduction) {
+        throw const ApiException(
+          'Use Create Production Batch in the Production Lifecycle workspace.',
+          code: 'legacy_production_disabled',
+          statusCode: 409,
+        );
+      }
+      if (existing != null && !existing.isQueued) {
+        result = existing;
+        return;
+      }
+      final probe = productionHealth;
+      final health = probe == null
+          ? (await reachable()
+                ? const ApiHealthResult.connected()
+                : const ApiHealthResult.unreachable(
+                    'FeedTrack is unavailable.',
+                  ))
+          : await probe();
+      if (!_selected(scope, generation)) throw _accountChanged;
+      final op =
+          existing ??
+          OfflineOperation(
+            id: newSubmissionToken(),
+            kind: OfflineKind.batch,
+            payload: body,
+            createdAt: _now(),
+          );
+      if (health.isUnreachable) {
+        final verify = reads.verifyOfflineProduction;
+        if (existing == null && verify != null) {
+          final feedId = body['feed_id'];
+          final formulaId = body['formula_id'];
+          final revision = body['formula_version'];
+          if (feedId is! int ||
+              formulaId is! int ||
+              revision is! String ||
+              !await verify(feedId, formulaId, revision)) {
+            throw const ApiException(
+              'Connect to FeedTrack and refresh production data before saving a new offline batch.',
+              code: 'formula_refresh_required',
+            );
+          }
+          if (!_selected(scope, generation)) throw _accountChanged;
+        }
+        if (existing == null &&
+            requireFormulaVersionForDraft &&
+            body['formula_version'] == null) {
+          throw const ApiException(
+            'Connect to FeedTrack and load the current recipe before saving this offline batch.',
+          );
+        }
+        if (existing == null) await _save(scope, op);
+        _transportLost();
+        result = op;
+        return;
+      }
+      if (!health.isConnected) throw ApiException(health.message);
+      _setConnection(OfflineConnection.online);
+
+      final token = await (currentToken?.call() ?? authorize(owner!));
+      if (token == null || token.isEmpty || !_selected(scope, generation)) {
+        throw const ApiException(
+          'Sign in again to record production.',
+          statusCode: 401,
+        );
+      }
+      _foreground.add(op.id);
+      try {
+        await _attempt(scope, op, token, foreground: true);
+        result = OfflineOperation.fromJson(
+          (await _store.operation(scope, op.id))!,
+        );
+      } finally {
+        _foreground.remove(op.id);
+        await _reload(scope);
+      }
+    });
+    _schedule();
+    return result;
+  }
+
+  Future<void> retry(OfflineOperation operation) async {
+    final scope = _requireScope();
+    await withOfflineLock(scope, () async {
+      final op = await _lookup(scope, operation.id);
+      if (op.status == OfflineStatus.failed &&
+          (op.errorCode == 'retry_limit' ||
+              op.errorCode == 'authorization' ||
+              op.errorCode == 'server_failure')) {
+        await _save(scope, op.change(OfflineStatus.pending, attempts: 0));
+      }
+    });
+    await check(resetProbeFailures: true);
+  }
+
+  Future<void> acceptReview(
+    OfflineOperation operation,
+    Json expectations,
+  ) async {
+    final scope = _requireScope();
+    await withOfflineLock(scope, () async {
+      final op = await _lookup(scope, operation.id);
+      if (op.status != OfflineStatus.requiresReview ||
+          op.errorCode != 'offline_conflict' ||
+          op.payload['submission_token'] !=
+              operation.payload['submission_token']) {
+        throw StateError('The operation no longer needs this review.');
+      }
+      // A 409 conflict is returned before any write. Explicit review creates a new submission.
+      await _save(
+        scope,
+        op.change(
+          OfflineStatus.pending,
+          attempts: 0,
+          replacement: {
+            ...op.payload,
+            'offline_expectations': expectations,
+            'submission_token': newSubmissionToken(),
+          },
+        ),
+      );
+    });
+    await check(resetProbeFailures: true);
+  }
+
+  Future<void> discard(OfflineOperation operation) async {
+    final scope = _requireScope();
+    await withOfflineLock(scope, () async {
+      final op = await _lookup(scope, operation.id);
+      if (!op.canDiscard) {
+        throw StateError(
+          'Confirm the server outcome before removing this operation.',
+        );
+      }
+      await _store.removeOperation(scope, op.id);
+      await _reload(scope);
+    });
+  }
+
+  Future<OfflineOperation> _lookup(String scope, String id) async {
+    final row = await _store.operation(scope, id);
+    if (reads.scope != scope || row == null) {
+      throw StateError('The operation is no longer available.');
+    }
+    return _decodeOperations([row]).single;
+  }
+
+  Future<void> _save(String scope, OfflineOperation op) async {
+    await _store.saveOperation(scope, op.id, op.toJson());
+    await _reload(scope);
+  }
+
+  String _requireScope() =>
+      reads.scope ??
+      (throw StateError('Sign in to access offline transactions.'));
+
+  Future<void> networkChanged(bool available) async {
+    _networkAvailable = available;
+    reads.networkAvailable = available;
+    if (!available) {
+      _timer?.cancel();
+      _setConnection(OfflineConnection.offline);
+      return;
+    }
+    await check(resetProbeFailures: true);
+  }
+
+  Future<void> check({
+    bool resetProbeFailures = false,
+    String? retryProductionOperation,
+  }) {
+    if (_disposed || !_networkAvailable) return Future.value();
+    if (resetProbeFailures) _probeFailures = 0;
+    if (_flight case final active?) return active;
+    final generation = reads.generation;
+    return _flight =
+        Future<void>.microtask(() => _check(retryProductionOperation))
+            .whenComplete(() {
+              _flight = null;
+              _notify();
+              _schedule();
+              if (reads.scope != null && generation != reads.generation) {
+                unawaited(check());
+              }
+            });
+  }
+
+  Future<void> _check(String? retryProductionOperation) async {
+    error = null;
+    final previousConnection = connection;
+    final needsRevalidation = connection != OfflineConnection.online;
+    if (needsRevalidation) _setConnection(OfflineConnection.checking);
+    try {
+      if (!await OfflineReads.live(reachable)
+              .timeout(const Duration(seconds: 12)) ||
+          !_networkAvailable) {
+        _probeFailures++;
+        _setConnection(OfflineConnection.offline);
+        return;
+      }
+      _setConnection(OfflineConnection.online);
+      final selected = reads.scope;
+      final user = _user;
+      if (selected == null || user == null || _disposed) {
+        _probeFailures = 0;
+        return;
+      }
+
+      final generation = reads.generation;
+      final previousSync = lastSync;
+
+      await withOfflineLock(
+        selected,
+        () => _drain(selected, user, needsRevalidation),
+      );
+
+      if (!isOffline) {
+        _probeFailures = 0;
+      }
+
+      if (_selected(selected, generation) &&
+          _networkAvailable &&
+          connection == OfflineConnection.online &&
+          user.role == User.roleProductionStaff &&
+          user.isApproved) {
+        await lifecycle?.run(user, retryOperation: retryProductionOperation);
+        if (!_selected(selected, generation) ||
+            !_networkAvailable ||
+            isOffline) {
+          return;
+        }
+        onProductionRefresh?.call(
+          user,
+          needsRevalidation ||
+              previousSync != lastSync ||
+              (lifecycle?.newlyConfirmed ?? 0) > 0,
+        );
+      }
+    } on TimeoutException {
+      _probeFailures++;
+      _setConnection(OfflineConnection.offline);
+    } on ApiException catch (failure) {
+      _probeFailures++;
+      error = failure.message;
+      if (_networkAvailable && connection == OfflineConnection.checking) {
+        _setConnection(previousConnection);
+      }
+    } catch (_) {
+      if (!_disposed) {
+        error = 'FeedTrack could not complete synchronization. Try again.';
+        _notify();
+      }
+    }
+  }
+
+  Future<void> _drain(String scope, User owner, bool needsRevalidation) async {
+    final generation = reads.generation;
+    if (!_selected(scope, generation)) return;
+    final rows = _decodeOperations(await _store.operations(scope))
+      ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    final ready = rows
+        .where((op) => op.isQueued)
+        .takeWhile((op) => !(op.nextAttempt?.isAfter(_now()) ?? false))
+        .toList();
+    final refreshable = rows.where(
+      (op) =>
+          op.supported &&
+          op.status == OfflineStatus.synced &&
+          op.refreshPending &&
+          op.serverId != null,
+    );
+    if (ready.isEmpty && refreshable.isEmpty && !needsRevalidation) {
+      await _reload(scope);
+      return;
+    }
+
+    String? token;
+    ApiException? denied;
+    try {
+      token = await OfflineReads.live(() => authorize(owner));
+    } on ApiException catch (failure) {
+      if (failure.transportFailure && failure.statusCode == null) {
+        _transportLost();
+        return;
+      }
+      if (failure.statusCode == 401 || failure.statusCode == 403) {
+        denied = failure;
+      } else {
+        rethrow;
+      }
+    }
+    if (!_selected(scope, generation)) return;
+    if (token == null || token.isEmpty) {
+      for (final op in ready) {
+        await _save(
+          scope,
+          op.change(
+            OfflineStatus.failed,
+            errorCode: 'authorization',
+            error:
+                denied?.message ??
+                'Sign in again to synchronize this operation.',
+          ),
+        );
+      }
+      return;
+    }
+    for (final op in ready) {
+      if (!_selected(scope, generation) || !_networkAvailable) return;
+      if (op.kind.role != owner.role) {
+        await _save(
+          scope,
+          op.change(
+            OfflineStatus.requiresReview,
+            errorCode: 'role_mismatch',
+            error: 'This draft does not belong to the current role and was not submitted.',
+          ),
+        );
+        continue;
+      }
+      if (requireQueuedPreconditions &&
+          op.kind == OfflineKind.batch &&
+          op.lastAttempt == null &&
+          op.payload['actual_output_kg'] == null) {
+        await _save(
+          scope,
+          op.change(
+            OfflineStatus.requiresReview,
+            errorCode: 'missing_precondition',
+            error: 'This older draft has no measured output. Open a new production entry and record the measured quantities.',
+          ),
+        );
+        continue;
+      }
+      if (requireQueuedPreconditions && !_hasPreconditions(op)) {
+        await _save(
+          scope,
+          op.change(
+            OfflineStatus.requiresReview,
+            errorCode: 'missing_precondition',
+            error: op.lastAttempt == null
+                ? 'The saved recipe or catalog snapshot is missing. Prepare a new draft from current data.'
+                : 'The saved recipe or catalog snapshot is missing. Verify the original submission in FeedTrack before creating another.',
+          ),
+        );
+        continue;
+      }
+      if (op.attempts >= _maxAttempts) {
+        await _save(
+          scope,
+          op.change(
+            OfflineStatus.failed,
+            errorCode: 'retry_limit',
+            error: 'The last server outcome is unavailable. Retry to check this submission.',
+          ),
+        );
+        continue;
+      }
+      if (op.kind == OfflineKind.batch) {
+        var proceed = true;
+        await withOfflineLock(
+          _productionLock(scope, op.payload['submission_token']),
+          () async {
+            final row = await _store.operation(scope, op.id);
+            if (row == null || !_selected(scope, generation)) return;
+            final latest = OfflineOperation.fromJson(row);
+            if (latest.isQueued &&
+                !(latest.nextAttempt?.isAfter(_now()) ?? false)) {
+              proceed = await _attempt(scope, latest, token!);
+            }
+          },
+        );
+        if (!proceed) return;
+      } else if (!await _attempt(scope, op, token)) {
+        return;
+      }
+    }
+    for (final op in refreshable) {
+      if (!_selected(scope, generation) || !_networkAvailable) return;
+      await _refreshConfirmed(scope, op, token);
+    }
+    await _reload(scope);
+  }
+
+  Future<bool> _attempt(
+    String scope,
+    OfflineOperation op,
+    String token, {
+    bool foreground = false,
+  }) async {
+    final running = op.change(
+      OfflineStatus.synchronizing,
+      attempts: op.attempts + 1,
+      lastAttempt: _now(),
+    );
+    await _save(scope, running);
+
+    SyncReceipt result;
+    try {
+      result = await OfflineReads.live(() => send(running), token: token);
+      if (result.id <= 0) {
+        throw const FormatException(
+          'Laravel did not return a valid saved identifier.',
+        );
+      }
+    } on ApiException catch (failure) {
+      final code = failure.statusCode;
+      if (foreground &&
+          op.kind == OfflineKind.batch &&
+          code != null &&
+          code >= 500) {
+        await _save(
+          scope,
+          running.change(
+            OfflineStatus.failed,
+            error: failure.message,
+            errorCode: 'server_failure',
+          ),
+        );
+        return true;
+      }
+      if (failure == ApiException.invalidResponse ||
+          failure.transportFailure ||
+          code == 408 ||
+          code == 429 ||
+          (code != null && code >= 500)) {
+        await _recordRetry(
+          scope,
+          running,
+          failure.message,
+          retryAfter: failure.retryAfter,
+        );
+        if (!foreground &&
+            (failure.transportFailure || (code != null && code >= 500))) {
+          _transportLost();
+        }
+        return false;
+      }
+      final review = code == 409 || code == 400 || code == 422 || code == 404;
+      final authorization = code == 401 || code == 403;
+      await _save(
+        scope,
+        running.change(
+          review ? OfflineStatus.requiresReview : OfflineStatus.failed,
+          error: failure.message,
+          errorCode: authorization
+              ? 'authorization'
+              : failure.code ??
+                    (code == 409
+                        ? 'conflict'
+                        : code == 400 || code == 422
+                        ? 'validation'
+                        : null),
+        ),
+      );
+      return !authorization;
+    } on FormatException {
+      await _recordRetry(
+        scope,
+        running,
+        'FeedTrack did not return a valid confirmation.',
+      );
+      return false;
+    } catch (_) {
+      // An unexpected failure cannot determine whether the request committed.
+      await _recordRetry(
+        scope,
+        running,
+        'FeedTrack could not confirm the server outcome.',
+      );
+      return false;
+    }
+
+    final confirmed = running.change(
+      OfflineStatus.synced,
+      result: result,
+      refreshPending: refresh != null,
+    );
+    await _save(scope, confirmed);
+    await _store.markSync(scope, _now());
+    await _reload(scope);
+
+    if (!foreground && reads.scope == scope) {
+      await _refreshConfirmed(scope, confirmed, token);
+    }
+
+    final owner = _user;
+
+    if (foreground &&
+        op.kind == OfflineKind.batch &&
+        !_disposed &&
+        reads.scope == scope &&
+        _networkAvailable &&
+        connection == OfflineConnection.online &&
+        owner != null &&
+        owner.role == User.roleProductionStaff &&
+        owner.isApproved) {
+      onProductionRefresh?.call(owner, true);
+    }
+
+    return true;
+  }
+
+  Future<void> _refreshConfirmed(
+    String scope,
+    OfflineOperation op,
+    String token,
+  ) async {
+    final refreshSaved = refresh;
+    if (!op.refreshPending || refreshSaved == null) return;
+    try {
+      await OfflineReads.live(() => refreshSaved(op), token: token);
+      await _save(scope, op.withRefreshedData());
+    } catch (_) {
+      // Keep the confirmed record and retry only reads on the next sync trigger.
+    }
+  }
+
+  Future<void> _recordRetry(
+    String scope,
+    OfflineOperation running,
+    String message, {
+    Duration? retryAfter,
+  }) async {
+    final exhausted = running.attempts >= _maxAttempts;
+    final backoff = Duration(seconds: 5 * (1 << (running.attempts - 1)));
+    final delay = retryAfter != null && retryAfter > backoff
+        ? retryAfter
+        : backoff;
+    await _save(
+      scope,
+      running.change(
+        exhausted ? OfflineStatus.failed : OfflineStatus.pending,
+        error: message,
+        errorCode: exhausted ? 'retry_limit' : null,
+        nextAttempt: exhausted ? null : _now().add(delay),
+      ),
+    );
+  }
+
+  void _transportLost() {
+    if (!isOffline) _probeFailures++;
+    _setConnection(OfflineConnection.offline);
+    if (_flight == null) _schedule();
+  }
+
+  void _setConnection(OfflineConnection state) {
+    if (_disposed) return;
+    connection = state;
+    reads.offline =
+        state == OfflineConnection.offline ||
+        (state == OfflineConnection.checking && reads.offline);
+    _notify();
+  }
+
+  void _schedule() {
+    _timer?.cancel();
+    if (_disposed || !_networkAvailable || _user == null) return;
+    if ((connection == OfflineConnection.offline || _probeFailures > 0) &&
+        _probeFailures < _maxAttempts) {
+      final seconds = min(120, 5 * (1 << min(_probeFailures, _maxAttempts)));
+      _timer = Timer(Duration(seconds: seconds), check);
+      return;
+    }
+    if (_probeFailures > 0) return;
+    if (connection != OfflineConnection.online) return;
+    final head = operations.reversed.where((op) => op.isQueued).firstOrNull;
+    final legacyRetry = head?.nextAttempt;
+    final lifecycleRetry = lifecycle?.nextAttempt;
+    final retry =
+        lifecycleRetry != null &&
+            (legacyRetry == null || lifecycleRetry.isBefore(legacyRetry))
+        ? lifecycleRetry
+        : legacyRetry;
+    if (retry == null) return;
+    final next = retry.difference(_now()).inMilliseconds;
+    _timer = Timer(Duration(milliseconds: max(250, next)), check);
+  }
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _timer?.cancel();
+    reads.onTransportFailure = null;
+    reads.onCacheRead = null;
+    super.dispose();
+  }
+}
+
+========================================
+FILE: lib/offline/offline_runtime.dart
+========================================
+import 'dart:async';
+
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../models/production_lifecycle_capabilities.dart';
+
+import '../api/api_client.dart';
+import '../api/api_exception.dart';
+import '../models/user.dart';
+import '../models/mobile_production_batch.dart';
+import '../models/mobile_production_status.dart';
+import '../models/provisional_inventory.dart';
+import '../providers/auth_provider.dart';
+import '../providers/mobile_production_provider.dart';
+import '../providers/production_offline_provider.dart';
+import '../providers/provisional_inventory_provider.dart';
+import '../services/api_health_service.dart';
+import '../services/auth_service.dart';
+import '../services/mobile_production_lifecycle_service.dart';
+import '../services/mobile_production_api_service.dart';
+import '../services/mobile_production_conflict_review_service.dart';
+import '../services/production_prefetch_service.dart';
+import '../services/production_inventory_snapshot_service.dart';
+import '../services/provisional_inventory_service.dart';
+import 'offline_gateway.dart';
+import 'mobile_production_store.dart';
+import 'mobile_production_sync.dart';
+import 'offline_reads.dart';
+import 'offline_store.dart';
+import 'offline_sync.dart';
+import 'production_inventory_snapshot_store.dart';
+
+class OfflineRuntime extends StatefulWidget {
+  const OfflineRuntime({
+    required this.child,
+    required this.authService,
+    required this.healthService,
+    super.key,
+  });
+
+  final Widget child;
+  final AuthService authService;
+  final ApiHealthService healthService;
+
+  @override
+  State<OfflineRuntime> createState() => _OfflineRuntimeState();
+}
+
+class _OfflineRuntimeState extends State<OfflineRuntime>
+    with WidgetsBindingObserver {
+  late final AuthProvider _auth;
+  late final OfflineSync _sync;
+  late final OfflineGateway _backend;
+
+  late final ProductionPrefetchService _productionPrefetch;
+  late final ProductionOfflineProvider _productionOffline;
+  late final MobileProductionProvider _mobileProduction;
+  late final ProvisionalInventoryProvider _provisionalInventory;
+  late final MobileProductionSync _lifecycleSync;
+  late final MobileProductionApiService _lifecycleApi;
+  late final MobileProductionConflictReviewService _conflictReview;
+  List<MobileProductionBatch> _previousBatches = const [];
+  List<OfflineOperation> _previousQueue = const [];
+
+  late final StreamSubscription<List<ConnectivityResult>> _connectivity;
+
+  final _network = Connectivity();
+
+  @override
+  void initState() {
+    super.initState();
+
+    _auth = context.read<AuthProvider>();
+
+    final profile = widget.authService;
+    final storage = profile.storageService;
+    final health = widget.healthService;
+
+    _backend = OfflineGateway(profile.apiClient);
+
+    final reads = OfflineReads(OfflineStore.platform());
+    final journal = MobileProductionStore(
+      reads: reads,
+      currentUser: () => _auth.user,
+    );
+    final snapshots = ProductionInventorySnapshotStore(reads);
+    final provisional = ProvisionalInventoryService(
+      journal: journal,
+      snapshots: snapshots,
+    );
+    _provisionalInventory = ProvisionalInventoryProvider(
+      inventory: provisional,
+      snapshots: ProductionInventorySnapshotService(
+        api: profile.apiClient,
+        store: snapshots,
+      ),
+    );
+    final productionLifecycle = MobileProductionLifecycleService(
+      store: journal,
+      provisionalInventory: provisional,
+    );
+    _mobileProduction = MobileProductionProvider(
+      capabilities: ProductionLifecycleCapabilities.rollout,
+      lifecycle: productionLifecycle,
+      onRecorded: () => unawaited(_checkNewLifecycleRecord()),
+    );
+    _lifecycleApi = MobileProductionApiService(api: profile.apiClient);
+    _conflictReview = MobileProductionConflictReviewService(
+      store: journal,
+      api: _lifecycleApi,
+      authorize: (owner) => _sync.authorize(owner),
+      online: () => mounted && _sync.connection == OfflineConnection.online,
+    );
+    _lifecycleSync = MobileProductionSync(
+      journal: journal,
+      api: _lifecycleApi,
+      authorize: (owner) => _sync.authorize(owner),
+      online: () => mounted && _sync.connection == OfflineConnection.online,
+      refresh: _mobileProduction.refresh,
+      reconcile: (owner, token, batches) =>
+          _provisionalInventory.download(owner, token, priority: batches),
+      needsReconciliation: () async {
+        final account = snapshots.accountFor(_auth.user);
+        if (account == null) return false;
+        final operations = await journal.allOperations();
+        if (!operations.any(
+          (op) => op.syncStatus == MobileProductionOperationStatus.applied,
+        )) {
+          return false;
+        }
+        final projection = await provisional.recover(account);
+        return operations.any(
+          (op) =>
+              op.syncStatus == MobileProductionOperationStatus.applied &&
+              projection.operationEvidence[op.operationUuid] !=
+                  InventoryInclusion.included,
+        );
+      },
+    );
+
+    _productionPrefetch = ProductionPrefetchService(
+      apiClient: profile.apiClient,
+      reads: reads,
+    );
+
+    _sync = OfflineSync(
+      reads: reads,
+
+      requireQueuedPreconditions: true,
+      allowNewLegacyProduction:
+          !ProductionLifecycleCapabilities.controlledRollout,
+
+      productionHealth: health.check,
+
+      currentToken: storage.getToken,
+
+      reachable: () async {
+        final result = await health.check();
+
+        if (!result.isConnected && !result.isUnreachable) {
+          throw ApiException(result.message);
+        }
+
+        return result.isConnected;
+      },
+
+      authorize: (owner) async {
+        final token = await storage.getToken();
+
+        if (token == null) {
+          _auth.handleUnauthorized();
+          return null;
+        }
+
+        try {
+          final saved = await OfflineReads.live(
+            () => profile.getCurrentUser(allowOffline: false),
+            token: token,
+          );
+
+          if (saved?.id != owner.id || saved?.role != owner.role) {
+            if (_auth.user == owner) {
+              _auth.handleUnauthorized();
+            }
+
+            return null;
+          }
+
+          return token;
+        } on ApiException catch (error) {
+          if (error.statusCode == 403 && _auth.user == owner) {
+            _auth.handleUnauthorized(error.message);
+          }
+
+          rethrow;
+        }
+      },
+
+      send: _backend.send,
+
+      refresh: _backend.refresh,
+
+      onProductionRefresh: _requestProductionPrefetch,
+      lifecycle: _lifecycleSync,
+    );
+
+    _productionOffline = ProductionOfflineProvider(
+      prefetch: _productionPrefetch,
+      authorize: _sync.authorize,
+      onInventoryRefresh: (owner, token) =>
+          unawaited(_provisionalInventory.download(owner, token)),
+      onInventoryCleared: () => unawaited(_provisionalInventory.reload()),
+    );
+
+    ApiClient.offlineReads = reads;
+
+    ApiClient.sessionExpired = _auth.handleUnauthorized;
+
+    _auth.addListener(_accountChanged);
+    _mobileProduction.addListener(_inventoryEvidenceChanged);
+    _sync.addListener(_inventoryEvidenceChanged);
+    _accountChanged();
+
+    WidgetsBinding.instance.addObserver(this);
+
+    _connectivity = _network.onConnectivityChanged.listen(
+      (results) => unawaited(
+        _sync.networkChanged(!results.contains(ConnectivityResult.none)),
+      ),
+      onError: (_) => unawaited(_sync.check()),
+    );
+
+    unawaited(_initialConnectivity());
+  }
+
+  Future<void> _initialConnectivity() async {
+    try {
+      final result = await _network.checkConnectivity();
+
+      if (mounted) {
+        await _sync.networkChanged(!result.contains(ConnectivityResult.none));
+      }
+    } catch (_) {
+      if (mounted) {
+        await _sync.check();
+      }
+    }
+  }
+
+  void _requestProductionPrefetch(User owner, bool force) {
+    if (mounted && _sync.connection == OfflineConnection.online) {
+      unawaited(_productionOffline.requestAutomatic(owner, force));
+    }
+  }
+
+  Future<void> _checkNewLifecycleRecord() async {
+    final generation = _sync.reads.generation;
+    if (_sync.busy) await _sync.check();
+    if (mounted && _sync.reads.generation == generation) await _sync.check();
+  }
+
+  void _accountChanged() {
+    final owner = _auth.user;
+
+    final scope = owner?.isApproved == true && owner?.isMobileRole == true
+        ? OfflineReads.scopeFor(owner!)
+        : null;
+
+    if (scope == _sync.reads.scope) {
+      return;
+    }
+
+    final selection = _sync.select(owner);
+
+    final restoration = _productionOffline.select(owner);
+
+    final productionSelection = _mobileProduction.select(owner);
+    final inventorySelection = _provisionalInventory.select(owner);
+
+    unawaited(
+      Future.wait([
+        selection,
+        restoration,
+        productionSelection,
+        inventorySelection,
+      ]).then((_) async {
+        if (owner != null && mounted && _auth.user == owner) {
+          await _sync.check();
+        }
+      }),
+    );
+  }
+
+  void _inventoryEvidenceChanged() {
+    final batches = _mobileProduction.batches;
+    final queue = _sync.operations;
+    if (identical(batches, _previousBatches) &&
+        identical(queue, _previousQueue)) {
+      return;
+    }
+    _previousBatches = batches;
+    _previousQueue = queue;
+    unawaited(_provisionalInventory.reload());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_initialConnectivity());
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+
+    _auth.removeListener(_accountChanged);
+    _mobileProduction.removeListener(_inventoryEvidenceChanged);
+    _sync.removeListener(_inventoryEvidenceChanged);
+
+    unawaited(_connectivity.cancel());
+
+    // Invalidate the selected account so that any
+    // remaining download cannot continue normally.
+    _sync.reads.select(null);
+
+    ApiClient.offlineReads = null;
+
+    ApiClient.sessionExpired = null;
+
+    _mobileProduction.dispose();
+    _lifecycleSync.dispose();
+    _provisionalInventory.dispose();
+    _productionOffline.dispose();
+    _sync.dispose();
+
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => MultiProvider(
+    providers: [
+      Provider<OfflineGateway>.value(value: _backend),
+
+      Provider<ProductionPrefetchService>.value(value: _productionPrefetch),
+      Provider<MobileProductionApiService>.value(value: _lifecycleApi),
+
+      Provider<MobileProductionConflictReviewService>.value(
+        value: _conflictReview,
+      ),
+
+      ChangeNotifierProvider<OfflineSync>.value(value: _sync),
+      ChangeNotifierProvider<ProductionOfflineProvider>.value(
+        value: _productionOffline,
+      ),
+      ChangeNotifierProvider<MobileProductionProvider>.value(
+        value: _mobileProduction,
+      ),
+      ChangeNotifierProvider<ProvisionalInventoryProvider>.value(
+        value: _provisionalInventory,
+      ),
+    ],
+
+    child: widget.child,
+  );
+}
+
+========================================
+FILE: lib/services/production_prefetch_service.dart
+========================================
+import 'package:dio/dio.dart';
+
+import '../api/api_client.dart';
+import '../api/api_exception.dart';
+import '../api/api_response.dart';
+import '../models/feed_formula.dart';
+import '../models/feed_product.dart';
+import '../models/inventory_item.dart';
+import '../models/production_offline_readiness.dart';
+import '../models/user.dart';
+import '../offline/offline_reads.dart';
+import 'feed_formula_service.dart';
+import 'feed_service.dart';
+import 'inventory_service.dart';
+
+enum ProductionPrefetchStage {
+  catalog,
+  inventory,
+  options,
+  details,
+  verifying,
+  finished,
+}
+
+typedef ProductionPrefetchProgress = ({
+  ProductionPrefetchStage stage,
+  int totalFeeds,
+  int processedFeeds,
+  int usableFeeds,
+  int verifiedFormulations,
+});
+
+class ProductionPrefetchResult {
+  const ProductionPrefetchResult({
+    required this.totalFeeds,
+    required this.usableFeeds,
+    required this.downloadedFormulations,
+    required this.unavailableFeedIds,
+    required this.failedFeedIds,
+    required this.inventoryDownloaded,
+    required this.cacheWriteFailed,
+    required this.finishedAt,
+    required this.formulations,
+  });
+
+  final int totalFeeds;
+  final int usableFeeds;
+  final int downloadedFormulations;
+
+  final List<int> unavailableFeedIds;
+  final List<int> failedFeedIds;
+
+  final bool inventoryDownloaded;
+  final bool cacheWriteFailed;
+
+  final DateTime finishedAt;
+  final Map<int, Map<int, String>> formulations;
+
+  bool get isComplete =>
+      failedFeedIds.isEmpty && inventoryDownloaded && !cacheWriteFailed;
+
+  bool get isReady => isComplete && downloadedFormulations > 0;
+
+  int get unavailableFeeds => unavailableFeedIds.length;
+
+  int get failedFeeds => failedFeedIds.length;
+}
+
+class ProductionPrefetchService {
+  ProductionPrefetchService({required ApiClient apiClient, required this.reads})
+    : _apiClient = apiClient,
+      _feeds = FeedService(apiClient: apiClient),
+      _formulas = FeedFormulaService(apiClient: apiClient),
+      _inventory = InventoryService(apiClient: apiClient);
+
+  final OfflineReads reads;
+  final ApiClient _apiClient;
+
+  final FeedService _feeds;
+  final FeedFormulaService _formulas;
+  final InventoryService _inventory;
+
+  static const _accountChanged = ApiException(
+    'The active FeedTrack account changed.',
+    statusCode: 401,
+  );
+
+  Future<ProductionPrefetchResult> download({
+    required User owner,
+    required String token,
+    void Function(ProductionPrefetchProgress)? onProgress,
+  }) async {
+    if (owner.role != User.roleProductionStaff || !owner.isApproved) {
+      throw const ApiException(
+        'This account cannot download production formulations.',
+        statusCode: 403,
+      );
+    }
+
+    if (token.trim().isEmpty) {
+      throw const ApiException(
+        'Sign in again before downloading production data.',
+        statusCode: 401,
+      );
+    }
+
+    final scope = OfflineReads.scopeFor(owner);
+    final generation = reads.generation;
+
+    _ensureAccount(scope, generation);
+
+    return OfflineReads.live(
+      () => OfflineReads.verifyWrites(
+        () => _downloadSnapshots(
+          scope: scope,
+          generation: generation,
+          onProgress: onProgress,
+        ),
+      ),
+      token: token,
+    );
+  }
+
+  Future<ProductionPrefetchResult> _downloadSnapshots({
+    required String scope,
+    required int generation,
+    required void Function(ProductionPrefetchProgress)? onProgress,
+  }) async {
+    _ensureAccount(scope, generation);
+
+    var cacheWriteFailed = false;
+
+    var inventoryDownloaded = false;
+    var usableFeeds = 0;
+    var downloadedFormulations = 0;
+    var processedFeeds = 0;
+    var totalFeeds = 0;
+    final formulations = <int, Map<int, String>>{};
+
+    void report(ProductionPrefetchStage stage) => onProgress?.call((
+      stage: stage,
+      totalFeeds: totalFeeds,
+      processedFeeds: processedFeeds,
+      usableFeeds: usableFeeds,
+      verifiedFormulations: downloadedFormulations,
+    ));
+
+    report(ProductionPrefetchStage.catalog);
+    final feeds = await _feeds.getFeeds();
+    _ensureAccount(scope, generation);
+    totalFeeds = feeds.length;
+    report(ProductionPrefetchStage.inventory);
+
+    final unavailableFeedIds = <int>[];
+    final failedFeedIds = <int>[];
+
+    // Retrieve physical inventory and reservation data.
+    try {
+      await _inventory.getInventory();
+
+      _ensureAccount(scope, generation);
+
+      inventoryDownloaded = true;
+    } on ApiException catch (error) {
+      _ensureAccount(scope, generation);
+      cacheWriteFailed = error.code == 'cache_write_failed';
+      _rethrowBlockingError(error);
+    }
+
+    // Download one feed at a time to avoid overloading
+    // the mobile device or Laravel server.
+    for (final feed in feeds) {
+      _ensureAccount(scope, generation);
+      report(ProductionPrefetchStage.options);
+
+      try {
+        // Download all usable formulation options.
+        final options = await _formulas.getOptions(feed.id);
+
+        _ensureAccount(scope, generation);
+        formulations[feed.id] = Map.unmodifiable({
+          for (final option in options) option.id: option.revision,
+        });
+
+        if (options.isEmpty) {
+          unavailableFeedIds.add(feed.id);
+          continue;
+        }
+
+        usableFeeds++;
+        report(ProductionPrefetchStage.details);
+
+        // Cache the default formulation because existing
+        // production screens can request it without an ID.
+        if (options.length == 1) {
+          await _formulas.getFormula(feed.id, expectedOption: options.single);
+          _ensureAccount(scope, generation);
+        }
+
+        // Cache explicit formulation ID requests as well.
+        // They have different cache keys from the default.
+        for (final option in options) {
+          _ensureAccount(scope, generation);
+
+          await _formulas.getFormula(
+            feed.id,
+            formulaId: option.id,
+            expectedOption: option,
+          );
+
+          _ensureAccount(scope, generation);
+
+          downloadedFormulations++;
+        }
+      } on ApiException catch (error) {
+        _ensureAccount(scope, generation);
+        cacheWriteFailed =
+            cacheWriteFailed || error.code == 'cache_write_failed';
+        _rethrowBlockingError(error);
+
+        failedFeedIds.add(feed.id);
+      } on FormatException {
+        _ensureAccount(scope, generation);
+
+        failedFeedIds.add(feed.id);
+      } finally {
+        processedFeeds++;
+      }
+    }
+
+    _ensureAccount(scope, generation);
+    report(ProductionPrefetchStage.verifying);
+
+    return ProductionPrefetchResult(
+      totalFeeds: feeds.length,
+      usableFeeds: usableFeeds,
+      downloadedFormulations: downloadedFormulations,
+      unavailableFeedIds: List.unmodifiable(unavailableFeedIds),
+      failedFeedIds: List.unmodifiable(failedFeedIds),
+      inventoryDownloaded: inventoryDownloaded,
+      cacheWriteFailed: cacheWriteFailed,
+      finishedAt: DateTime.now().toUtc(),
+      formulations: Map.unmodifiable(formulations),
+    );
+  }
+
+  Future<bool> verifySnapshots(ProductionOfflineReadiness readiness) async {
+    final scope = readiness.scope;
+    final generation = reads.generation;
+    try {
+      _ensureAccount(scope, generation);
+      for (final identifier in readiness.requiredSnapshots) {
+        final endpoint = Uri.parse(identifier);
+        final request = RequestOptions(
+          baseUrl: _apiClient.dio.options.baseUrl,
+          path: endpoint.path,
+          queryParameters: endpoint.queryParameters,
+        );
+        final cached = await reads.cached(
+          request,
+          request.uri.toString(),
+          scope,
+          announce: false,
+        );
+        _ensureAccount(scope, generation);
+        if (cached == null) return false;
+        switch (endpoint.path) {
+          case '/feeds':
+            final feeds = ApiResponse.decodeList(
+              cached.data,
+              FeedProduct.fromJson,
+            );
+            if (feeds.length != readiness.formulations.length ||
+                feeds.map((feed) => feed.id).toSet().length != feeds.length ||
+                feeds.any(
+                  (feed) => !readiness.formulations.containsKey(feed.id),
+                )) {
+              return false;
+            }
+          case '/inventory':
+            ApiResponse.decodeList(cached.data, InventoryItem.fromJson);
+          case final path when path.endsWith('/options'):
+            final feedId = int.parse(endpoint.pathSegments[1]);
+            final expected = readiness.formulations[feedId]!;
+            final actual = ApiResponse.decodeList(
+              cached.data,
+              FeedFormulaOption.fromJson,
+            );
+            if (actual.length != expected.length ||
+                actual.any(
+                  (option) => expected[option.id] != option.revision,
+                )) {
+              return false;
+            }
+        }
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _ensureAccount(String scope, int generation) {
+    if (reads.scope != scope || reads.generation != generation) {
+      throw _accountChanged;
+    }
+  }
+
+  void _rethrowBlockingError(ApiException error) {
+    final status = error.statusCode;
+
+    // Stop downloading if the server is unreachable,
+    // the account is unauthorized, or the server
+    // requests that the client retry later.
+    if (error.transportFailure ||
+        status == 401 ||
+        status == 403 ||
+        status == 408 ||
+        status == 429 ||
+        (status != null && status >= 500)) {
+      throw error;
+    }
+  }
+}
+
+========================================
+FILE: lib/providers/production_offline_provider.dart
+========================================
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+
+import '../api/api_exception.dart';
+import '../models/production_offline_readiness.dart';
+import '../models/user.dart';
+import '../offline/offline_reads.dart';
+import '../services/production_prefetch_service.dart';
+
+class ProductionOfflineProvider extends ChangeNotifier {
+  ProductionOfflineProvider({
+    required this.prefetch,
+    required this.authorize,
+    this.onInventoryRefresh,
+    this.onInventoryCleared,
+    DateTime Function()? now,
+  }) : _now = now ?? DateTime.now {
+    _reads.onProductionCacheChange = _cacheChanged;
+    _reads.verifyOfflineProduction = _verifyFormulation;
+    _reads.store.onSnapshotsCleared = _snapshotsCleared;
+  }
+
+  final ProductionPrefetchService prefetch;
+  final Future<String?> Function(User owner) authorize;
+  final void Function(User owner, String token)? onInventoryRefresh;
+  final VoidCallback? onInventoryCleared;
+  final DateTime Function() _now;
+  OfflineReads get _reads => prefetch.reads;
+
+  static const _interval = Duration(minutes: 5);
+  static const _needsRefresh =
+      'Connect to FeedTrack and refresh production data.';
+  static const _storageFailure =
+      'FeedTrack could not verify the saved production data on this device.';
+
+  User? _owner;
+  int? _generation;
+  Future<void>? _restoring;
+  Future<void>? _flight;
+  User? _pendingOwner;
+  DateTime? _lastRoutineAttempt;
+  bool _disposed = false;
+  bool _validating = false;
+  ProductionOfflineReadiness? _state;
+  ProductionPrefetchProgress? _progress;
+
+  ProductionOfflineReadiness? get state => _state;
+  ProductionPrefetchProgress? get progress => _progress;
+
+  Future<void> select(User? user) {
+    final eligible =
+        user?.isApproved == true && user?.role == User.roleProductionStaff;
+    final owner = eligible ? user : null;
+    final scope = owner == null ? null : OfflineReads.scopeFor(owner);
+    if (_state?.scope == scope && _generation == _reads.generation) {
+      return _restoring ?? Future.value();
+    }
+    _owner = owner;
+    _generation = _reads.generation;
+    _pendingOwner = null;
+    _lastRoutineAttempt = null;
+    _progress = null;
+    _state = scope == null ? null : ProductionOfflineReadiness(scope: scope);
+    final restoration = scope == null ? null : _restore(scope, _generation!);
+    _restoring = restoration;
+    notifyListeners();
+    return restoration ?? Future.value();
+  }
+
+  bool _active(String scope, int generation) =>
+      !_disposed &&
+      _state?.scope == scope &&
+      _reads.scope == scope &&
+      _reads.generation == generation;
+
+  Future<void> _restore(String scope, int generation) async {
+    try {
+      final row = await _reads.store.readProductionReadiness(scope);
+      final restored = row == null
+          ? null
+          : ProductionOfflineReadiness.fromJson(row);
+      if (!_active(scope, generation)) return;
+      if (restored?.scope != scope) {
+        if (row != null) {
+          _set(
+            _state!.copyWith(
+              status: ProductionOfflineReadinessStatus.stale,
+              failure: _needsRefresh,
+            ),
+          );
+        }
+        return;
+      }
+      final verified =
+          !restored!.cacheVerified || await prefetch.verifySnapshots(restored);
+      if (!_active(scope, generation)) return;
+      if (verified) {
+        _set(restored);
+      } else {
+        await _invalidate(restored, generation, _needsRefresh);
+      }
+    } catch (_) {
+      if (_active(scope, generation)) {
+        _set(
+          _state!.copyWith(
+            status: ProductionOfflineReadinessStatus.stale,
+            failure: _storageFailure,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> refresh() {
+    final owner = _owner;
+    if (owner == null) return Future.value();
+    return _request(owner, force: true, manual: true);
+  }
+
+  Future<void> requestAutomatic(User owner, bool force) =>
+      _request(owner, force: force, manual: false);
+
+  Future<void> _request(
+    User owner, {
+    required bool force,
+    required bool manual,
+  }) {
+    final scope = OfflineReads.scopeFor(owner);
+    final generation = _reads.generation;
+    if (!_active(scope, generation)) return Future.value();
+    final flight = _flight;
+    if (flight != null) {
+      if (_lastRoutineAttempt == null || (!manual && force)) {
+        _pendingOwner = owner;
+      }
+      return flight;
+    }
+    final previous = _lastRoutineAttempt;
+    if (!force && previous != null && _now().difference(previous) < _interval) {
+      return Future.value();
+    }
+    if (_reads.networkAvailable == false) {
+      if (manual) {
+        _set(
+          _state!.copyWith(
+            failure:
+                'FeedTrack is offline. Reconnect to refresh production data.',
+          ),
+        );
+      }
+      return Future.value();
+    }
+    _lastRoutineAttempt = _now();
+    final job = _download(owner, scope, generation).whenComplete(() {
+      _flight = null;
+      final pending = _pendingOwner;
+      _pendingOwner = null;
+      if (pending != null && !_disposed) {
+        unawaited(requestAutomatic(pending, true));
+      }
+    });
+    _flight = job;
+    return job;
+  }
+
+  Future<void> _download(User owner, String scope, int generation) async {
+    await _restoring;
+    if (!_active(scope, generation)) return;
+    final previous = _state!;
+    final attempt = _now().toUtc();
+    final inProgress = previous.copyWith(
+      status: ProductionOfflineReadinessStatus.downloading,
+      cacheVerified: false,
+      lastAttemptedDownload: attempt,
+    );
+    var beganDownload = false;
+    try {
+      _set(inProgress);
+      final token = await authorize(owner);
+      if (!_active(scope, generation)) return;
+      if (token == null || token.isEmpty) {
+        throw const ApiException(
+          'Sign in again before refreshing production data.',
+        );
+      }
+      final markerSaved = await _persist(
+        inProgress.copyWith(failure: _needsRefresh),
+      );
+      if (!_active(scope, generation)) return;
+      if (!markerSaved) throw const ApiException(_storageFailure);
+      beganDownload = true;
+      final result = await prefetch.download(
+        owner: owner,
+        token: token,
+        onProgress: (value) {
+          if (_active(scope, generation) && value != _progress) {
+            _progress = value;
+            notifyListeners();
+          }
+        },
+      );
+      if (!_active(scope, generation)) return;
+      final status = result.isReady
+          ? ProductionOfflineReadinessStatus.ready
+          : result.isComplete
+          ? ProductionOfflineReadinessStatus.unavailable
+          : result.downloadedFormulations > 0 || result.inventoryDownloaded
+          ? ProductionOfflineReadinessStatus.partial
+          : ProductionOfflineReadinessStatus.failed;
+      var next = ProductionOfflineReadiness(
+        scope: scope,
+        status: status,
+        totalFeeds: result.totalFeeds,
+        usableFeeds: result.usableFeeds,
+        downloadedFormulations: result.downloadedFormulations,
+        unavailableFeedIds: result.unavailableFeedIds,
+        failedFeedIds: result.failedFeedIds,
+        inventoryDownloaded: result.inventoryDownloaded,
+        cacheVerified: result.isComplete,
+        lastSuccessfulDownload: previous.lastSuccessfulDownload,
+        lastAttemptedDownload: attempt,
+        failure: result.cacheWriteFailed
+            ? _storageFailure
+            : result.isComplete
+            ? null
+            : 'Some production data could not be downloaded. Refresh to try again.',
+        formulations: result.formulations,
+      );
+      if (result.isComplete) {
+        final valid = await prefetch.verifySnapshots(next);
+        if (!_active(scope, generation)) return;
+        next = valid
+            ? next.copyWith(lastSuccessfulDownload: result.finishedAt)
+            : next.copyWith(
+                status: ProductionOfflineReadinessStatus.stale,
+                cacheVerified: false,
+                failure: _needsRefresh,
+              );
+      }
+      final saved = await _persist(next);
+      if (!_active(scope, generation)) return;
+      _finish(
+        saved
+            ? next
+            : next.copyWith(
+                status: ProductionOfflineReadinessStatus.stale,
+                cacheVerified: false,
+                failure: _storageFailure,
+              ),
+      );
+      onInventoryRefresh?.call(owner, token);
+    } catch (error) {
+      if (!_active(scope, generation)) return;
+      final failure = error is ApiException
+          ? error.message
+          : 'Unable to refresh production data. Try again.';
+      final retain =
+          previous.isReady &&
+          (error is ApiException && error.transportFailure) &&
+          (!beganDownload || await prefetch.verifySnapshots(previous));
+      if (!_active(scope, generation)) return;
+      final next = previous.copyWith(
+        status: retain
+            ? ProductionOfflineReadinessStatus.ready
+            : previous.lastSuccessfulDownload != null
+            ? ProductionOfflineReadinessStatus.stale
+            : ProductionOfflineReadinessStatus.failed,
+        cacheVerified: retain,
+        lastAttemptedDownload: attempt,
+        failure: failure,
+      );
+      final saved = await _persist(next);
+      if (!_active(scope, generation)) return;
+      _finish(
+        saved
+            ? next
+            : next.copyWith(
+                status: ProductionOfflineReadinessStatus.stale,
+                cacheVerified: false,
+                failure: _storageFailure,
+              ),
+      );
+    }
+  }
+
+  Future<bool> _persist(ProductionOfflineReadiness value) async {
+    try {
+      final json = value.toJson();
+      await _reads.store.saveProductionReadiness(value.scope, json);
+      return jsonEncode(
+            await _reads.store.readProductionReadiness(value.scope),
+          ) ==
+          jsonEncode(json);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _invalidate(
+    ProductionOfflineReadiness value,
+    int generation,
+    String message,
+  ) async {
+    if (!_active(value.scope, generation)) return;
+    final stale = value.copyWith(
+      status: ProductionOfflineReadinessStatus.stale,
+      cacheVerified: false,
+      failure: message,
+    );
+    _set(stale);
+    await _persist(stale);
+  }
+
+  void _snapshotsCleared(String scope) {
+    final value = _state;
+    if (value?.scope == scope && value != null) {
+      onInventoryCleared?.call();
+      _finish(
+        value.copyWith(
+          status: ProductionOfflineReadinessStatus.stale,
+          cacheVerified: false,
+          failure: _needsRefresh,
+        ),
+      );
+    }
+  }
+
+  void _cacheChanged(String scope, bool saved) {
+    final value = _state;
+    if (value == null || !value.cacheVerified || value.scope != scope) return;
+    if (!saved) {
+      unawaited(_invalidate(value, _reads.generation, _storageFailure));
+    } else if (!_validating) {
+      unawaited(_verifyCurrent(value, _reads.generation));
+    }
+  }
+
+  Future<bool> verifyOfflineProduction() async {
+    await _restoring;
+    final value = _state;
+    final generation = _reads.generation;
+    if (value == null || !value.isReady || !_active(value.scope, generation)) {
+      return false;
+    }
+    return _verifyCurrent(value, generation);
+  }
+
+  Future<bool> _verifyCurrent(
+    ProductionOfflineReadiness value,
+    int generation,
+  ) async {
+    _validating = true;
+    try {
+      final verified = await prefetch.verifySnapshots(value);
+      if (!_active(value.scope, generation) || !identical(value, _state)) {
+        return false;
+      }
+      if (!verified) await _invalidate(value, generation, _needsRefresh);
+      return verified;
+    } finally {
+      _validating = false;
+    }
+  }
+
+  Future<bool> _verifyFormulation(
+    int feedId,
+    int formulaId,
+    String revision,
+  ) async {
+    if (!await verifyOfflineProduction()) return false;
+    return _state?.formulations[feedId]?[formulaId] == revision;
+  }
+
+  void _set(ProductionOfflineReadiness value) {
+    _state = value;
+    notifyListeners();
+  }
+
+  void _finish(ProductionOfflineReadiness value) {
+    _progress = null;
+    _set(value);
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _reads.onProductionCacheChange = null;
+    _reads.verifyOfflineProduction = null;
+    _reads.store.onSnapshotsCleared = null;
+    super.dispose();
+  }
+}
+
+========================================
+FILE: lib/providers/provisional_inventory_provider.dart
+========================================
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../api/api_exception.dart';
+import '../models/mobile_production_status.dart';
+import '../models/provisional_inventory.dart';
+import '../models/user.dart';
+import '../offline/production_inventory_snapshot_store.dart';
+import '../services/production_inventory_snapshot_service.dart';
+import '../services/provisional_inventory_service.dart';
+
+class ProvisionalInventoryProvider extends ChangeNotifier {
+  ProvisionalInventoryProvider({
+    required this.inventory,
+    required this.snapshots,
+  });
+
+  final ProvisionalInventoryService inventory;
+  final ProductionInventorySnapshotService snapshots;
+  ProductionInventoryAccount? _account;
+  ProductionInventoryAccount? _downloading;
+  Future<bool>? _downloadFlight;
+  ProvisionalInventoryProjection? _projection;
+  Future<void>? _flight;
+  bool _dirty = false;
+  bool _disposed = false;
+  String? _downloadError;
+  String? _readError;
+
+  bool _active(ProductionInventoryAccount? account) =>
+      !_disposed &&
+      account != null &&
+      _account == account &&
+      snapshots.store.isCurrent(account);
+
+  bool get loading =>
+      _active(_account) && (_downloading == _account || _flight != null);
+  String? get error => _active(_account) ? _readError ?? _downloadError : null;
+  ProvisionalInventoryProjection? get projection =>
+      _active(_account) ? _projection : null;
+
+  Future<void> select(User? owner) {
+    if (_disposed) return Future.value();
+    final account = snapshots.store.accountFor(owner);
+    if (account == _account) return _flight ?? Future.value();
+    _account = account;
+    _projection = null;
+    _readError = null;
+    _downloadError = null;
+    notifyListeners();
+    return reload();
+  }
+
+  Future<void> reload() {
+    if (!_active(_account)) return Future.value();
+    _dirty = true;
+    return _flight ??= Future<void>.microtask(_read).whenComplete(() {
+      _flight = null;
+      if (!_disposed) {
+        if (_dirty && _active(_account)) {
+          unawaited(reload());
+        } else {
+          notifyListeners();
+        }
+      }
+    });
+  }
+
+  Future<void> _read() async {
+    while (_dirty && _active(_account)) {
+      _dirty = false;
+      final account = _account!;
+      try {
+        final projected = await inventory.recover(account);
+        if (_active(account)) {
+          _projection = projected;
+          _readError = null;
+        }
+      } catch (_) {
+        if (_active(account)) {
+          _projection = null;
+          _readError = 'Saved production inventory could not be verified.';
+        }
+      }
+    }
+  }
+
+  Future<bool> download(
+    User owner,
+    String token, {
+    Set<String> priority = const {},
+  }) async {
+    final account = snapshots.store.accountFor(owner);
+    if (account == null || !_active(account)) return false;
+    while (_downloading == account && _downloadFlight != null) {
+      final previous = _downloadFlight!;
+      if (priority.isEmpty) return previous;
+      await previous;
+      if (!_active(account)) return false;
+    }
+    _downloading = account;
+    final flight = Future<bool>.microtask(
+      () => _download(account, token, priority),
+    );
+    _downloadFlight = flight;
+    return flight;
+  }
+
+  Future<bool> _download(
+    ProductionInventoryAccount account,
+    String token,
+    Set<String> priority,
+  ) async {
+    if (!_active(account)) return false;
+    _downloadError = null;
+    notifyListeners();
+    try {
+      final recovered = await inventory.journal.recover();
+      final legacy = await inventory.legacyRows(account);
+      if (!_active(account)) return false;
+      // Prioritize batches with delivery evidence that can require reconciliation.
+      final operations = recovered.operationsByBatch.entries;
+      final batchIds = [
+        ...priority,
+        for (final entry in operations)
+          if (entry.value.any(
+            (op) =>
+                op.delivery.attempts > 0 ||
+                op.syncStatus != MobileProductionOperationStatus.pending,
+          ))
+            entry.key,
+        ...operations.map((entry) => entry.key),
+      ];
+      await snapshots.download(
+        account,
+        token: token,
+        batchIds: batchIds,
+        legacyReceipts: ProvisionalInventoryService.observedLegacyReceipts(
+          legacy,
+        ),
+      );
+      return _active(account);
+    } on ApiException catch (error) {
+      if (_active(account)) _downloadError = error.message;
+    } on MobileProductionException catch (error) {
+      if (_active(account)) _downloadError = error.message;
+    } catch (_) {
+      if (_active(account)) {
+        _downloadError = 'Production inventory could not be refreshed.';
+      }
+    } finally {
+      if (_downloading == account) {
+        _downloading = null;
+        _downloadFlight = null;
+      }
+      if (_active(account)) await reload();
+    }
+    return false;
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _account = null;
+    super.dispose();
+  }
+}
+
+========================================
+FILE: lib/services/production_inventory_snapshot_service.dart
+========================================
+import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
+
+import '../api/api_client.dart';
+import '../api/api_exception.dart';
+import '../models/production_inventory_snapshot.dart';
+import '../offline/offline_lock.dart'
+    if (dart.library.js_interop) '../offline/offline_lock_web.dart';
+import '../offline/offline_reads.dart';
+import '../offline/production_inventory_snapshot_store.dart';
+
+class ProductionInventorySnapshotService {
+  ProductionInventorySnapshotService({required this.api, required this.store});
+
+  final ApiClient api;
+  final ProductionInventorySnapshotStore store;
+
+  Future<void> download(
+    ProductionInventoryAccount account, {
+    required String token,
+    required Iterable<String> batchIds,
+    Iterable<String> legacyReceipts = const [],
+  }) => withOfflineLock(
+    '${account.scope}/production-inventory-download',
+    () async {
+      store.ensureCurrent(account);
+      final requested = batchIds
+          .toSet()
+          .take(maxInventorySnapshotBatches)
+          .toSet();
+      try {
+        final snapshot = await OfflineReads.live(
+          () => api.getValidated(
+            '/production-lifecycle/inventory-snapshot',
+            (body) => ProductionInventorySnapshot.fromServer(
+              body,
+              scope: account.scope,
+              userId: account.userId,
+              downloadedAt: DateTime.now().toUtc(),
+              legacyReceipts: legacyReceipts,
+            ),
+            queryParameters: {
+              if (requested.isNotEmpty) 'batch_ids[]': requested.toList(),
+            },
+          ),
+          token: token,
+        );
+        store.ensureCurrent(account);
+        if (!setEquals(requested, snapshot.coveredBatches)) {
+          throw const FormatException(
+            'The inventory response covered a different set of batches.',
+          );
+        }
+        await store.replace(account, snapshot);
+      } on FormatException {
+        await store.invalidate(account);
+        throw ApiException.invalidResponse;
+      } on DioException catch (failure) {
+        final error = ApiException.fromDio(failure);
+        if (identical(error, ApiException.invalidResponse)) {
+          await store.invalidate(account);
+        }
+        throw error;
+      }
+    },
+  );
+}
+
+========================================
+FILE: lib/services/feed_formula_service.dart
+========================================
+import 'package:dio/dio.dart';
+
+import '../api/api_client.dart';
+import '../api/api_exception.dart';
+import '../api/api_response.dart';
+import '../models/feed_formula.dart';
+
+class FeedFormulaService {
+  final ApiClient apiClient;
+
+  FeedFormulaService({ApiClient? apiClient})
+    : apiClient = apiClient ?? ApiClient();
+
+  Future<List<FeedFormulaOption>> getOptions(int feedId) async {
+    try {
+      return await apiClient.getValidated('/feed-formulas/$feedId/options', (
+        data,
+      ) {
+        final options = ApiResponse.decodeList(
+          data,
+          FeedFormulaOption.fromJson,
+        );
+        if (options.any(
+              (option) => option.id <= 0 || option.baseQuantityKg <= 0,
+            ) ||
+            options.map((option) => option.id).toSet().length !=
+                options.length) {
+          throw ApiException.invalidResponse;
+        }
+        return options;
+      });
+    } on DioException catch (error) {
+      throw ApiException.fromDio(error);
+    }
+  }
+
+  Future<void> verifyForProduction(
+    int feedId,
+    FeedFormula formula, {
+    int? formulaId,
+  }) async {
+    List<FeedFormulaOption> options;
+    try {
+      options = await getOptions(feedId);
+    } on ApiException catch (error) {
+      if (error.statusCode == 404) {
+        options = const [];
+      } else if (error.transportFailure && error.statusCode == null) {
+        throw const ApiException(
+          'This formulation has not been verified for offline production. Connect to FeedTrack and refresh the production data.',
+          code: 'formula_refresh_required',
+        );
+      } else {
+        rethrow;
+      }
+    }
+    if (options.isEmpty) {
+      throw const ApiException(
+        'No usable formulation is available for this feed.',
+        code: 'formula_refresh_required',
+      );
+    }
+    if (formula.feedId != feedId ||
+        (formulaId != null && formula.id != formulaId) ||
+        !options.any(formula.matchesOption)) {
+      throw const ApiException(
+        'The selected formulation has changed. Reload the current formulation before creating a new production batch.',
+        code: 'formula_refresh_required',
+      );
+    }
+  }
+
+  Future<FeedFormula> getFormula(
+    int feedId, {
+    int? formulaId,
+    FeedFormulaOption? expectedOption,
+  }) async {
+    try {
+      return await apiClient.getValidated('/feed-formulas/$feedId', (data) {
+        final formula = FeedFormula.fromJson(ApiResponse.readDataObject(data));
+        if (formula.feedId != feedId ||
+            formula.id <= 0 ||
+            (expectedOption != null && formula.version == null) ||
+            (formulaId != null && formula.id != formulaId) ||
+            formula.items.isEmpty ||
+            formula.items.any(
+              (item) => item.rawMaterialId <= 0 || item.referenceKg <= 0,
+            ) ||
+            formula.items.map((item) => item.rawMaterialId).toSet().length !=
+                formula.items.length) {
+          throw ApiException.invalidResponse;
+        }
+        if (expectedOption != null && !formula.matchesOption(expectedOption)) {
+          throw const ApiException(
+            'A formulation changed during download. Refresh the production data again.',
+            code: 'formula_changed',
+          );
+        }
+        return formula;
+      }, queryParameters: formulaId == null ? null : {'formula_id': formulaId});
+    } on DioException catch (error) {
+      throw ApiException.fromDio(error);
+    } on FormatException {
+      throw const ApiException(
+        'The server returned an invalid feed formulation response.',
+      );
+    }
+  }
+}
+
+========================================
+FILE: lib/screens/production/create_production_batch_form.dart
+========================================
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import '../../api/api_exception.dart';
+import '../../app/feedtrack_ui.dart';
+import '../../app/theme.dart';
+import '../../models/cashier_amounts.dart';
+import '../../models/feed_formula.dart';
+import '../../models/feed_product.dart';
+import '../../models/load_status.dart';
+import '../../models/mobile_production_batch.dart';
+import '../../models/mobile_production_requests.dart';
+import '../../models/mobile_production_status.dart';
+import '../../models/production_quantities.dart';
+import '../../models/transaction_requests.dart';
+import '../../providers/feed_provider.dart';
+import '../../providers/mobile_production_provider.dart';
+import '../../providers/production_offline_provider.dart';
+import '../../providers/provisional_inventory_provider.dart';
+import '../../services/feed_formula_service.dart';
+import 'production_feed_category.dart';
+import 'widgets/lifecycle_ingredient_requirements.dart';
+import 'widgets/lifecycle_quantity_input.dart';
+
+class CreateProductionBatchForm extends StatefulWidget {
+  const CreateProductionBatchForm({
+    required this.production,
+    required this.feeds,
+    required this.formulas,
+    this.readiness,
+    this.inventory,
+    this.now,
+    super.key,
+  });
+
+  final MobileProductionProvider production;
+  final FeedProvider feeds;
+  final FeedFormulaService formulas;
+  final ProductionOfflineProvider? readiness;
+  final ProvisionalInventoryProvider? inventory;
+  final DateTime Function()? now;
+
+  @override
+  State<CreateProductionBatchForm> createState() =>
+      _CreateProductionBatchFormState();
+}
+
+class _CreateProductionBatchFormState extends State<CreateProductionBatchForm> {
+  static const _stale =
+      'The selected formulation has changed. Reload the current formulation before creating a new production batch.';
+  static const _unverified =
+      'This formulation has not been verified for offline production. Refresh production data while connected.';
+  static const _noFormula = 'No usable formulation is available for this feed.';
+
+  final _quantity = TextEditingController();
+  final _remarks = TextEditingController();
+  final _scroll = ScrollController();
+  late final MobileProductionCreationIntent _intent;
+  late final ({String scope, int generation})? _account;
+  late final Listenable _changes;
+  late DateTime _date;
+  ProductionFeedCategory? _category;
+  String _density = '';
+  FeedProduct? _feed;
+  List<FeedFormulaOption> _options = const [];
+  int? _optionId;
+  FeedFormula? _formula;
+  ProductionBatchUnit _unit = ProductionBatchUnit.kilograms;
+  int _request = 0;
+  bool _loading = false;
+  bool _verified = false;
+  bool _reloadRequired = false;
+  bool _checking = false;
+  bool _quantityEdited = false;
+  String? _unitError;
+  String? _formulaError;
+  String? _submissionError;
+
+  bool get _active =>
+      mounted &&
+      _account != null &&
+      widget.production.activeAccount == _account;
+  int? get _planned => LifecycleQuantityInput.grams(_quantity.text, _unit);
+  bool get _validRemarks =>
+      _remarks.text.runes.length <= maxMobileProductionTextLength;
+
+  @override
+  void initState() {
+    super.initState();
+    _account = widget.production.activeAccount;
+    _intent = MobileProductionCreationIntent.allocate();
+    _date = DateUtils.dateOnly(
+      CashierAmounts.businessDate((widget.now ?? DateTime.now)()),
+    );
+    _changes = Listenable.merge([
+      widget.production,
+      widget.feeds,
+      widget.readiness,
+      widget.inventory,
+    ]);
+    if (widget.feeds.status == LoadStatus.initial) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_active) unawaited(widget.feeds.loadFeeds());
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    _quantity.dispose();
+    _remarks.dispose();
+    super.dispose();
+  }
+
+  Map<int, int>? _requirements(FeedFormula? formula, int? planned) {
+    if (formula == null || planned == null) return null;
+    return scaleProductionIngredients(
+      {for (final item in formula.items) item.rawMaterialId: item.referenceKg},
+      formula.baseQuantityKg,
+      planned,
+    );
+  }
+
+  bool _knownChanged(FeedFormula? formula) {
+    if (formula == null) return false;
+    final readiness = widget.readiness?.state;
+    if (readiness?.cacheVerified != true) return false;
+    return readiness!.formulations[formula.feedId]?[formula.id] !=
+        formula.version;
+  }
+
+  bool _isVerified(FeedFormula? formula) =>
+      _verified &&
+      !_reloadRequired &&
+      !_knownChanged(formula) &&
+      (widget.readiness == null || widget.readiness!.state?.isReady == true);
+
+  void _clearFormula() {
+    _request++;
+    _options = const [];
+    _optionId = null;
+    _formula = null;
+    _verified = false;
+    _loading = false;
+    _reloadRequired = false;
+    _formulaError = null;
+    _submissionError = null;
+  }
+
+  void _selectCategory(ProductionFeedCategory? category) {
+    if (category == _category) return;
+    setState(() {
+      _category = category;
+      _density = '';
+      if (_feed == null || category?.includes(_feed!) != true) {
+        _feed = null;
+        _clearFormula();
+      }
+    });
+  }
+
+  void _selectDensity(String? density) {
+    setState(() {
+      _density = density ?? '';
+      if (_density.isNotEmpty && _feed?.density != _density) {
+        _feed = null;
+        _clearFormula();
+      }
+    });
+  }
+
+  void _selectFeed(FeedProduct feed) {
+    setState(() {
+      _feed = feed;
+      _clearFormula();
+    });
+    unawaited(_loadOptions(feed));
+  }
+
+  bool _current(int request) => _active && request == _request;
+
+  Future<void> _loadOptions(FeedProduct feed, {int? preferred}) async {
+    final request = ++_request;
+    setState(() {
+      _loading = true;
+      _formula = null;
+      _verified = false;
+      _reloadRequired = false;
+      _formulaError = null;
+      _submissionError = null;
+      _optionId = null;
+      _options = const [];
+    });
+    try {
+      final options = await widget.formulas.getOptions(feed.id);
+      if (!_current(request)) return;
+      final matching = options
+          .where((item) => item.id == preferred)
+          .firstOrNull;
+      final option = options.length == 1 ? options.single : matching;
+      setState(() {
+        _options = options;
+        _loading = option != null;
+        if (options.isEmpty) _formulaError = _noFormula;
+      });
+      if (option != null) await _loadFormula(feed, option);
+    } on ApiException catch (failure) {
+      if (_current(request)) _showFormulaError(failure);
+    }
+  }
+
+  Future<void> _loadFormula(FeedProduct feed, FeedFormulaOption option) async {
+    final request = ++_request;
+    setState(() {
+      _loading = true;
+      _optionId = option.id;
+      _formula = null;
+      _verified = false;
+      _formulaError = null;
+      _submissionError = null;
+    });
+    try {
+      final formula = await widget.formulas.getFormula(
+        feed.id,
+        formulaId: option.id,
+        expectedOption: option,
+      );
+      if (!_current(request)) return;
+      final verified = await widget.production.verifyFormulation(formula);
+      if (!_current(request)) return;
+      setState(() {
+        _formula = formula;
+        _verified = verified;
+        _loading = false;
+      });
+    } on ApiException catch (failure) {
+      if (_current(request)) _showFormulaError(failure);
+    }
+  }
+
+  void _showFormulaError(ApiException failure) {
+    final reload =
+        failure.code == 'formula_changed' ||
+        failure.code == 'formula_refresh_required';
+    setState(() {
+      _loading = false;
+      _verified = false;
+      _reloadRequired = reload;
+      _formulaError = reload
+          ? _stale
+          : failure.statusCode == 404
+          ? _noFormula
+          : failure.transportFailure
+          ? _unverified
+          : failure.message;
+    });
+  }
+
+  void _changeUnit(ProductionBatchUnit unit) {
+    if (_unit == unit) return;
+    final previous = _planned;
+    final converted = previous == null
+        ? null
+        : LifecycleQuantityInput.convert(previous, unit);
+    setState(() {
+      _unitError = _quantity.text.trim().isNotEmpty && converted == null
+          ? 'Enter a quantity in the new unit. The previous entry could not be converted exactly.'
+          : null;
+      _unit = unit;
+      if (converted != null || _unitError != null) {
+        _quantity.text = converted ?? '';
+      }
+      _submissionError = null;
+    });
+  }
+
+  Future<void> _pickDate() async {
+    final date = await showDatePicker(
+      context: context,
+      initialDate: _date,
+      firstDate: DateTime(1),
+      lastDate: DateTime(9999, 12, 31),
+    );
+    if (_active && date != null) setState(() => _date = date);
+  }
+
+  bool _canSubmit(
+    FeedProduct? feed,
+    FeedFormula? formula,
+    Map<int, int>? requirements,
+  ) =>
+      widget.production.canCreateProduction &&
+      !_checking &&
+      !_loading &&
+      feed != null &&
+      _feed?.id == feed.id &&
+      formula != null &&
+      _isVerified(formula) &&
+      _validRemarks &&
+      requirements != null &&
+      formula.items.every((item) {
+        final inventory = widget.inventory;
+        final stock = inventory == null
+            ? item.verifiedProductionAvailableKg
+            : inventory.projection?.safeAvailable(item.rawMaterialId);
+        return stock != null && stock >= requirements[item.rawMaterialId]!;
+      });
+
+  Future<void> _submit(
+    FeedProduct feed,
+    FeedFormula formula,
+    int planned,
+    Map<int, int> requirements,
+  ) async {
+    if (!_active || !_canSubmit(feed, formula, requirements)) return;
+    final request = MobileProductionCreateRequest(
+      intent: _intent,
+      feed: feed,
+      formula: formula,
+      batchDate: _date,
+      plannedQuantityGrams: planned,
+      remarks: _remarks.text.isEmpty ? null : _remarks.text,
+    );
+    await _perform(() async {
+      await widget.formulas.verifyForProduction(
+        feed.id,
+        formula,
+        formulaId: formula.id,
+      );
+      if (!mounted || !_active) return null;
+      if (!_isVerified(formula)) {
+        throw const MobileProductionException(
+          'production_refresh_required',
+          _unverified,
+        );
+      }
+      final formulated = requirements.values.fold(
+        0,
+        (sum, value) => sum + value,
+      );
+      final date = MaterialLocalizations.of(context)
+          .formatMediumDate(request.batchDate);
+      final confirmed = await feedTrackConfirm(
+        context,
+        title: 'Create Production Batch',
+        message:
+            '${feed.name}\n${formula.name ?? 'Formulation'} · v${formula.versionNumber ?? _options.firstWhere((option) => option.id == formula.id).version}\n'
+            '$date\nPlanned ${formatProductionKg(planned)} kg\nFormulated input ${formatProductionKg(formulated)} kg',
+        action: 'Record Pending Batch',
+      );
+      if (!_active || !confirmed) return null;
+      if (!_isVerified(formula)) {
+        throw const MobileProductionException(
+          'production_refresh_required',
+          _unverified,
+        );
+      }
+      return widget.production.createProduction(request);
+    });
+  }
+
+  Future<void> _perform(
+    Future<MobileProductionBatch?> Function() action,
+  ) async {
+    if (!_active || _checking) return;
+    setState(() {
+      _checking = true;
+      _submissionError = null;
+    });
+    MobileProductionBatch? result;
+    try {
+      result = await action();
+    } on ApiException catch (failure) {
+      if (_active) _showFormulaError(failure);
+    } on MobileProductionException catch (failure) {
+      if (_active) {
+        setState(() {
+          _submissionError = failure.message;
+          if (failure.code == 'production_refresh_required') _verified = false;
+        });
+        if (widget.production.unconfirmedCreation != null) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (_active && _scroll.hasClients) _scroll.jumpTo(0);
+          });
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _checking = false);
+    }
+    if (mounted && _active && result != null) {
+      Navigator.of(context).pop(result);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: _changes,
+    builder: (context, _) {
+      final active = _active && widget.production.capabilities.canPrepareBatch;
+      final frozen = widget.production.unconfirmedCreation;
+      final busy = _checking || widget.production.isRecording;
+      return PopScope(
+        canPop: !busy,
+        child: Scaffold(
+          backgroundColor: AppTheme.platinum,
+          appBar: AppBar(
+            title: const Text('Create Production Batch'),
+            backgroundColor: AppTheme.blackForest,
+            foregroundColor: AppTheme.white,
+          ),
+          body: !active
+              ? const Center(
+                  child: Text(
+                    'Production preparation is unavailable for this account.',
+                  ),
+                )
+              : SafeArea(
+                  child: ListView(
+                    controller: _scroll,
+                    padding: const EdgeInsets.all(16),
+                    children: [
+                      if (!widget
+                          .production
+                          .capabilities
+                          .operationalCreationEnabled)
+                        const Text(
+                          'Lifecycle production recording is not yet enabled. Inventory protection and synchronization must be completed before new batches can be recorded.',
+                        ),
+                      if (frozen != null) ...[
+                        const SizedBox(height: 12),
+                        _section('Previous recording', [
+                          Text(
+                            '${frozen.feed.name} · ${formatProductionKg(frozen.plannedQuantityGrams)} kg',
+                          ),
+                          if (_submissionError case final message?)
+                            _error(context, message),
+                          Text(
+                            widget.production.canRetryUnconfirmed
+                                ? 'The journal has no matching batch. You can retry the original request.'
+                                : 'Check the local journal before retrying this request.',
+                          ),
+                          TextButton(
+                            onPressed: busy
+                                ? null
+                                : () => _perform(
+                                    widget.production.recoverCreation,
+                                  ),
+                            child: const Text('Check Local Journal'),
+                          ),
+                          if (widget.production.canRetryUnconfirmed)
+                            FilledButton(
+                              onPressed: busy
+                                  ? null
+                                  : () => _perform(
+                                      widget
+                                          .production
+                                          .retryUnconfirmedCreation,
+                                    ),
+                              child: const Text('Retry Original Request'),
+                            ),
+                        ]),
+                      ],
+                      _buildDraft(busy || frozen != null),
+                      if (frozen == null && _submissionError != null)
+                        _error(context, _submissionError!),
+                    ],
+                  ),
+                ),
+        ),
+      );
+    },
+  );
+
+  Widget _buildDraft(bool locked) {
+    final feeds = widget.feeds.feeds
+        .where((feed) => _category?.includes(feed) == true)
+        .toList();
+    final densities =
+        feeds
+            .map((feed) => feed.density)
+            .nonNulls
+            .where((value) => value.trim().isNotEmpty)
+            .toSet()
+            .toList()
+          ..sort();
+    final density = densities.contains(_density) ? _density : '';
+    final products = feeds
+        .where((feed) => density.isEmpty || feed.density == density)
+        .toList();
+    final feed = products.where((item) => item.id == _feed?.id).firstOrNull;
+    final formula = feed == null ? null : _formula;
+    final planned = _planned;
+    final requirements = _requirements(formula, planned);
+    final selectedOption = _options
+        .where((option) => option.id == _optionId)
+        .firstOrNull;
+    final reload = _reloadRequired || _knownChanged(formula);
+    final verified = _isVerified(formula);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _section('Feed product', [
+          _dropdown(
+            'Feed category',
+            _category,
+            ProductionFeedCategory.values,
+            (category) => category.label,
+            locked ? null : _selectCategory,
+          ),
+          if (densities.isNotEmpty)
+            _dropdown(
+              'Feed density',
+              density,
+              ['', ...densities],
+              (name) => name.isEmpty ? 'All densities' : name,
+              locked ? null : _selectDensity,
+            ),
+          _dropdown(
+            'Feed product',
+            feed?.id,
+            products.map((item) => item.id),
+            (id) => products.firstWhere((item) => item.id == id).name,
+            locked
+                ? null
+                : (id) {
+                    if (id != null) {
+                      _selectFeed(products.firstWhere((item) => item.id == id));
+                    }
+                  },
+          ),
+          if (widget.feeds.status == LoadStatus.loading)
+            const LinearProgressIndicator(),
+          if (widget.feeds.status == LoadStatus.error)
+            FeedTrackEmptyState(
+              widget.feeds.error ?? 'Unable to load feed products.',
+              retry: locked ? null : widget.feeds.loadFeeds,
+            ),
+        ]),
+        _section('Formulation', [
+          if (feed == null)
+            const Text('Select a feed product to see its usable formulations.'),
+          if (feed != null && _options.isNotEmpty)
+            _dropdown(
+              'Usable formulation',
+              selectedOption?.id,
+              _options.map((option) => option.id),
+              (id) => _options.firstWhere((option) => option.id == id).label,
+              locked || reload
+                  ? null
+                  : (id) {
+                      if (id != null) {
+                        unawaited(
+                          _loadFormula(
+                            feed,
+                            _options.firstWhere((option) => option.id == id),
+                          ),
+                        );
+                      }
+                    },
+            ),
+          if (_loading)
+            const LinearProgressIndicator(
+              semanticsLabel: 'Loading formulation',
+            ),
+          if (feed != null &&
+              !_loading &&
+              (reload ||
+                  _formulaError != null ||
+                  formula != null && !verified)) ...[
+            _error(context, reload ? _stale : _formulaError ?? _unverified),
+            TextButton(
+              onPressed: locked
+                  ? null
+                  : () => _loadOptions(feed, preferred: _optionId),
+              child: const Text('Reload Formulation'),
+            ),
+          ],
+          if (formula != null && verified)
+            const Text('Verified for offline production'),
+        ]),
+        _section('Production details', [
+          OutlinedButton.icon(
+            onPressed: locked ? null : _pickDate,
+            icon: const Icon(Icons.calendar_today_outlined),
+            label: Text(
+              'Production date · ${MaterialLocalizations.of(context).formatMediumDate(_date)}',
+            ),
+          ),
+          LifecycleQuantityInput(
+            controller: _quantity,
+            unit: _unit,
+            enabled: !locked,
+            error:
+                _unitError ??
+                (_quantityEdited && planned == null
+                    ? 'Enter a positive quantity with up to three decimals (maximum 99999999.999 kg).'
+                    : null),
+            onUnitChanged: _changeUnit,
+            onChanged: () => setState(() {
+              _quantityEdited = true;
+              _unitError = null;
+              _submissionError = null;
+            }),
+          ),
+          TextField(
+            controller: _remarks,
+            enabled: !locked,
+            maxLines: 3,
+            onChanged: (_) => setState(() => _submissionError = null),
+            decoration: InputDecoration(
+              labelText: 'Remarks (optional)',
+              errorText: _validRemarks
+                  ? null
+                  : 'Use at most $maxMobileProductionTextLength characters.',
+            ),
+          ),
+        ]),
+        if (formula != null && planned != null && requirements == null)
+          _error(context, 'The formulation cannot be scaled to this quantity.'),
+        if (formula != null && planned != null && requirements != null)
+          _section(null, [
+            LifecycleIngredientRequirements(
+              formula: formula,
+              plannedGrams: planned,
+              requirements: requirements,
+              projection: widget.inventory?.projection,
+              useAuthoritativeInventory: widget.inventory != null,
+            ),
+          ]),
+        FilledButton(
+          onPressed: !locked && _canSubmit(feed, formula, requirements)
+              ? () => _submit(feed!, formula!, planned!, requirements!)
+              : null,
+          child: Text(
+            _checking ? 'Checking batch…' : 'Create Production Batch',
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _dropdown<T>(
+    String label,
+    T? selected,
+    Iterable<T> values,
+    String Function(T) display,
+    ValueChanged<T?>? onChanged,
+  ) => DropdownButtonFormField<T>(
+    key: ValueKey((label, selected)),
+    initialValue: selected,
+    isExpanded: true,
+    decoration: InputDecoration(labelText: label),
+    items: [
+      for (final value in values)
+        DropdownMenuItem<T>(
+          value: value,
+          child: Text(display(value), overflow: TextOverflow.ellipsis),
+        ),
+    ],
+    onChanged: onChanged,
+  );
+
+  Widget _section(String? title, List<Widget> children) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 10),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 12,
+      children: [
+        if (title != null)
+          Text(title, style: Theme.of(context).textTheme.titleMedium),
+        ...children,
+      ],
+    ),
+  );
+
+  Widget _error(BuildContext context, String message) => Semantics(
+    liveRegion: true,
+    child: Text(
+      message,
+      style: TextStyle(color: Theme.of(context).colorScheme.error),
+    ),
+  );
+}
+
+========================================
+FILE: lib/widgets/production_offline_status_card.dart
+========================================
+import 'package:flutter/material.dart';
+
+import '../app/feedtrack_ui.dart';
+import '../models/production_offline_readiness.dart';
+import '../providers/production_offline_provider.dart';
+import '../services/production_prefetch_service.dart';
+
+class ProductionOfflineStatusCard extends StatelessWidget {
+  const ProductionOfflineStatusCard({
+    required this.provider,
+    required this.offline,
+    this.scope,
+    super.key,
+  });
+
+  final ProductionOfflineProvider provider;
+  final bool offline;
+  final String? scope;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: provider,
+    builder: (context, _) {
+      final state = provider.state;
+      if (state == null || (scope != null && state.scope != scope)) {
+        return const SizedBox.shrink();
+      }
+      final progress = provider.progress;
+      final downloading =
+          state.status == ProductionOfflineReadinessStatus.downloading;
+      final (badge, label) = switch (state.status) {
+        ProductionOfflineReadinessStatus.notDownloaded => (
+          'pending',
+          'Not downloaded',
+        ),
+        ProductionOfflineReadinessStatus.downloading => (
+          'processing',
+          'Downloading production data',
+        ),
+        ProductionOfflineReadinessStatus.ready => (
+          'completed',
+          'Ready for offline production',
+        ),
+        ProductionOfflineReadinessStatus.partial => (
+          'review',
+          'Partially downloaded',
+        ),
+        ProductionOfflineReadinessStatus.stale => (
+          'review',
+          'Refresh required',
+        ),
+        ProductionOfflineReadinessStatus.failed => (
+          'failed',
+          'Download failed',
+        ),
+        ProductionOfflineReadinessStatus.unavailable => (
+          'pending',
+          'No usable formulations',
+        ),
+      };
+      final localizations = MaterialLocalizations.of(context);
+      final refreshed = state.lastSuccessfulDownload?.toLocal();
+      final total = progress?.totalFeeds ?? state.totalFeeds;
+      final count =
+          progress?.verifiedFormulations ?? state.downloadedFormulations;
+      final usable = progress?.usableFeeds ?? state.usableFeeds;
+      final unavailable = state.unavailableFeedIds.length;
+      final stage = switch (progress?.stage) {
+        ProductionPrefetchStage.catalog => 'Loading the feed catalog…',
+        ProductionPrefetchStage.inventory => 'Downloading inventory…',
+        ProductionPrefetchStage.options || ProductionPrefetchStage.details =>
+          'Checking formulations (${progress!.processedFeeds} of $total feeds processed)…',
+        ProductionPrefetchStage.verifying ||
+        ProductionPrefetchStage.finished => 'Verifying saved snapshots…',
+        null => 'Connecting to FeedTrack…',
+      };
+      return FeedTrackRecordCard(
+        title: 'Production Offline Data',
+        subtitle: [
+          if (downloading) stage,
+          '$count formulations downloaded · $usable of $total feed products have usable formulations',
+          if (!downloading)
+            '$unavailable feed ${unavailable == 1 ? 'product' : 'products'} without usable formulations',
+          if (state.failedFeedIds.isNotEmpty && !downloading)
+            '${state.failedFeedIds.length} feed downloads failed',
+          if (!downloading)
+            switch (state.status) {
+              ProductionOfflineReadinessStatus.stale =>
+                'Inventory snapshot requires verification',
+              _ when state.inventoryDownloaded =>
+                'Inventory snapshot downloaded',
+              _ => 'Inventory snapshot unavailable',
+            },
+          if (refreshed != null)
+            'Last successful refresh ${localizations.formatShortDate(refreshed)} ${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(refreshed))}',
+          if (!downloading && state.failure != null) state.failure!,
+          if (offline) 'Production data is based on the last downloaded snapshot. Current stock availability will be verified during synchronization.',
+        ].join('\n'),
+        statuses: [FeedTrackStatusBadge(badge, displayText: label)],
+        actions: [
+          TextButton.icon(
+            onPressed: downloading ? null : provider.refresh,
+            icon: const Icon(Icons.refresh),
+            label: const Text('Refresh production data'),
+          ),
+        ],
+      );
+    },
+  );
+}

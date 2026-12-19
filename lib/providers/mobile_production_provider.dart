@@ -105,16 +105,20 @@ class MobileProductionProvider extends ChangeNotifier {
 
   bool canRecordAction(String id, MobileProductionAction action) {
     final batch = findBatch(id);
+
     return canCreateProduction &&
         batch != null &&
         batch.localStatus == action.previousStatus &&
         !batch.requiresReview &&
+        !operationsForBatch(id)
+            .any((operation) => operation.hasEffectiveApplication) &&
         !_hasRecoveryIssue(id, _recoveryIssues);
   }
 
   Future<bool> verifyFormulation(FeedFormula formula) async {
     final account = activeAccount;
-    final verify = _reads.verifyOfflineProduction;
+    final verify =
+        _reads.verifySelectedProduction ?? _reads.verifyOfflineProduction;
     final revision = formula.version;
     if (account == null || verify == null || revision == null) return false;
     final ready = await verify(formula.feedId, formula.id, revision);

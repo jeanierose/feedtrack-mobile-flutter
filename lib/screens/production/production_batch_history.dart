@@ -114,7 +114,7 @@ class ProductionBatchHistoryScreen extends StatelessWidget {
                 FeedTrackRecordCard(
                   title: batch.reference,
                   subtitle: [batch.feedName, batch.date].nonNulls.join(' · '),
-                  value: '${batch.weightKg} kg',
+                  value: batch.weightKg == null ? null : '${batch.weightKg} kg',
                   statuses: [FeedTrackStatusBadge(batch.status)],
                   onTap: () => _showBatch(context, batch),
                 ),
@@ -204,7 +204,9 @@ Future<void> _showBatch(
             Text('Voided: ${stamp(voided)}'),
           const SizedBox(height: 8),
           Text(
-            'Finished feed: ${batch.weightKg} kg · ${batch.fullSacks} × 50 kg sacks + ${batch.remainingKg} kg loose',
+            batch.weightKg == null
+                ? 'Finished feed output has not been recorded.'
+                : 'Finished feed: ${batch.weightKg} kg${batch.fullSacks != null && batch.remainingKg != null ? ' · ${batch.fullSacks} × 50 kg sacks + ${batch.remainingKg} kg loose' : ''}',
           ),
           const SizedBox(height: 8),
           FeedTrackStatusBadge(batch.status),

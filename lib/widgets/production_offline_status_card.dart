@@ -65,6 +65,10 @@ class ProductionOfflineStatusCard extends StatelessWidget {
           progress?.verifiedFormulations ?? state.downloadedFormulations;
       final usable = progress?.usableFeeds ?? state.usableFeeds;
       final unavailable = state.unavailableFeedIds.length;
+      final countsAvailable =
+          total > 0 ||
+          state.lastSuccessfulDownload != null ||
+          state.status == ProductionOfflineReadinessStatus.unavailable;
       final stage = switch (progress?.stage) {
         ProductionPrefetchStage.catalog => 'Loading the feed catalog…',
         ProductionPrefetchStage.inventory => 'Downloading inventory…',
@@ -78,8 +82,11 @@ class ProductionOfflineStatusCard extends StatelessWidget {
         title: 'Production Offline Data',
         subtitle: [
           if (downloading) stage,
-          '$count formulations downloaded · $usable of $total feed products have usable formulations',
-          if (!downloading)
+          if (countsAvailable)
+            '$count formulations downloaded · $usable of $total feed products have usable formulations'
+          else if (!downloading)
+            'Feed and formulation counts are unavailable.',
+          if (!downloading && countsAvailable)
             '$unavailable feed ${unavailable == 1 ? 'product' : 'products'} without usable formulations',
           if (state.failedFeedIds.isNotEmpty && !downloading)
             '${state.failedFeedIds.length} feed downloads failed',

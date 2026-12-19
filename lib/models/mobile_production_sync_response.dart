@@ -277,17 +277,21 @@ class MobileProductionSyncFailure implements Exception {
     final ProductionJson data = raw is List && raw.isEmpty
         ? const {}
         : productionObject(raw);
+
     final kind = switch (code) {
       'missing_predecessor' => MobileProductionFailureKind.ordering,
       'sequence_already_used' ||
       'batch_requires_review' ||
       'idempotency_mismatch' ||
       'lifecycle_validation_failed' ||
+      'insufficient_raw_material_stock' ||
       'required_record_unavailable' => MobileProductionFailureKind.review,
       _ => throw invalidProductionResponse,
     };
+
     final recorded =
         code == 'lifecycle_validation_failed' ||
+        code == 'insufficient_raw_material_stock' ||
         code == 'required_record_unavailable';
     if (recorded ||
         [

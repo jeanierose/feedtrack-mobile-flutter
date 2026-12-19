@@ -28,9 +28,10 @@ class OfflineSync extends ChangeNotifier {
     this.onProductionRefresh,
     this.lifecycle,
     this.requireQueuedPreconditions = false,
+    this.allowNewLegacyProduction = true,
     DateTime Function()? now,
   }) : _now = now ?? DateTime.now {
-    reads.onTransportFailure = _transportLost;
+    reads.onTransportFailure = _checkAfterRequestFailure;
     reads.onCacheRead = _notify;
   }
 
@@ -44,6 +45,7 @@ class OfflineSync extends ChangeNotifier {
   final void Function(User owner, bool force)? onProductionRefresh;
   final MobileProductionSync? lifecycle;
   final bool requireQueuedPreconditions;
+  final bool allowNewLegacyProduction;
   final _foreground = <String>{};
   final DateTime Function() _now;
   OfflineStore get _store => reads.store;
@@ -59,6 +61,7 @@ class OfflineSync extends ChangeNotifier {
   OfflineConnection connection = OfflineConnection.checking;
   List<OfflineOperation> operations = const [];
   DateTime? lastSync;
+  int productionConfirmationRevision = 0;
   String? error;
   bool get busy => _flight != null;
   bool get isOffline => connection == OfflineConnection.offline;
@@ -274,16 +277,17 @@ class OfflineSync extends ChangeNotifier {
         body,
       );
       if (!_selected(scope, generation)) throw _accountChanged;
+      if (existing == null && !allowNewLegacyProduction) {
+        throw const ApiException(
+          'Use Create Production Batch in the Production Lifecycle workspace.',
+          code: 'legacy_production_disabled',
+          statusCode: 409,
+        );
+      }
       if (existing != null && !existing.isQueued) {
         result = existing;
         return;
       }
-      if (existing != null &&
-          (existing.nextAttempt?.isAfter(_now()) ?? false)) {
-        result = existing;
-        return;
-      }
-
       final probe = productionHealth;
       final health = probe == null
           ? (await reachable()
@@ -463,7 +467,6 @@ class OfflineSync extends ChangeNotifier {
 
   Future<void> _check(String? retryProductionOperation) async {
     error = null;
-    final previousConnection = connection;
     final needsRevalidation = connection != OfflineConnection.online;
     if (needsRevalidation) _setConnection(OfflineConnection.checking);
     try {
@@ -471,7 +474,14 @@ class OfflineSync extends ChangeNotifier {
               .timeout(const Duration(seconds: 12)) ||
           !_networkAvailable) {
         _probeFailures++;
-        _setConnection(OfflineConnection.offline);
+        error = _networkAvailable
+            ? 'Cannot reach FeedTrack. Check the server address and try again.'
+            : null;
+        _setConnection(
+          _networkAvailable
+              ? OfflineConnection.unavailable
+              : OfflineConnection.offline,
+        );
         return;
       }
       _setConnection(OfflineConnection.online);
@@ -505,6 +515,9 @@ class OfflineSync extends ChangeNotifier {
             isOffline) {
           return;
         }
+        if ((lifecycle?.newlyConfirmed ?? 0) > 0) {
+          productionConfirmationRevision++;
+        }
         onProductionRefresh?.call(
           user,
           needsRevalidation ||
@@ -514,16 +527,28 @@ class OfflineSync extends ChangeNotifier {
       }
     } on TimeoutException {
       _probeFailures++;
-      _setConnection(OfflineConnection.offline);
+      error = 'FeedTrack did not answer in time. Try checking the connection again.';
+      _setConnection(
+        _networkAvailable
+            ? OfflineConnection.unavailable
+            : OfflineConnection.offline,
+      );
     } on ApiException catch (failure) {
       _probeFailures++;
       error = failure.message;
       if (_networkAvailable && connection == OfflineConnection.checking) {
-        _setConnection(previousConnection);
+        _setConnection(OfflineConnection.unavailable);
       }
     } catch (_) {
       if (!_disposed) {
         error = 'FeedTrack could not complete synchronization. Try again.';
+        if (connection == OfflineConnection.checking) {
+          _setConnection(
+            _networkAvailable
+                ? OfflineConnection.unavailable
+                : OfflineConnection.offline,
+          );
+        }
         _notify();
       }
     }
@@ -815,14 +840,27 @@ class OfflineSync extends ChangeNotifier {
   }
 
   void _transportLost() {
-    if (!isOffline) _probeFailures++;
-    _setConnection(OfflineConnection.offline);
-    if (_flight == null) _schedule();
+    if (!_networkAvailable) {
+      _setConnection(OfflineConnection.offline);
+      return;
+    }
+    _checkAfterRequestFailure();
+  }
+
+  void _checkAfterRequestFailure() {
+    if (_disposed ||
+        !_networkAvailable ||
+        _flight != null ||
+        _timer?.isActive == true) {
+      return;
+    }
+    _timer = Timer(const Duration(seconds: 2), check);
   }
 
   void _setConnection(OfflineConnection state) {
     if (_disposed) return;
     connection = state;
+    reads.backendReachable = state == OfflineConnection.online;
     reads.offline =
         state == OfflineConnection.offline ||
         (state == OfflineConnection.checking && reads.offline);

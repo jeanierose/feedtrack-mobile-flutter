@@ -219,7 +219,7 @@ class MobileProductionBatch {
         );
       }
       if (operation.syncStatus == MobileProductionOperationStatus.applied) {
-        final data = operation.delivery.serverResponse?['data'];
+        final data = operation.effectiveServerResponse?['data'];
         final production = data is Map ? data['production'] : null;
         if (unresolved != null ||
             production is! Map<String, Object?> ||

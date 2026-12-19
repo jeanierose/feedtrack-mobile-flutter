@@ -3,6 +3,7 @@ import 'package:dio/dio.dart';
 import '../api/api_client.dart';
 import '../api/api_exception.dart';
 import '../models/mobile_production_history_record.dart';
+import '../models/mobile_production_conflict_review.dart';
 import '../models/mobile_production_operation.dart';
 import '../models/mobile_production_status.dart';
 import '../models/mobile_production_sync_response.dart';
@@ -12,6 +13,69 @@ class MobileProductionApiService {
   const MobileProductionApiService({required this.api});
 
   final ApiClient api;
+
+  Future<MobileProductionConflictReview> conflictReview(
+    MobileProductionOperation operation, {
+    required String token,
+  }) async {
+    if (token.isEmpty) {
+      throw const ApiException(
+        'Sign in to retrieve the production review.',
+        statusCode: 401,
+      );
+    }
+
+    if (!isMobileProductionUuid(operation.operationUuid)) {
+      throw ApiException.invalidResponse;
+    }
+
+    final reads = ApiClient.offlineReads;
+    final generation = reads?.generation;
+
+    void ensureAccount() {
+      if (reads != null &&
+          (reads.scope != operation.accountScope ||
+              reads.generation != generation)) {
+        throw const ApiException(
+          'The active FeedTrack account changed.',
+          statusCode: 401,
+        );
+      }
+    }
+
+    ensureAccount();
+
+    try {
+      return await OfflineReads.live(() async {
+        final response = await api.dio.get<Object?>(
+          '/production-lifecycle/operations/'
+          '${operation.operationUuid}/review',
+        );
+
+        ensureAccount();
+
+        if (response.statusCode != 200 ||
+            response.extra['fromOfflineCache'] == true) {
+          throw invalidProductionResponse;
+        }
+
+        final review = MobileProductionConflictReview.parse(
+          response.data,
+          operation,
+        );
+
+        ensureAccount();
+
+        return review;
+      }, token: token);
+    } on FormatException {
+      throw ApiException.invalidResponse;
+    } on TypeError {
+      throw ApiException.invalidResponse;
+    } on DioException catch (failure) {
+      throw ApiException.fromDio(failure);
+    }
+  }
 
   Future<MobileProductionHistoryPage> history(
     int page, {

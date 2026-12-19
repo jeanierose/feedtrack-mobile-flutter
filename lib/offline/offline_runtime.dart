@@ -4,6 +4,8 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../models/production_lifecycle_capabilities.dart';
+
 import '../api/api_client.dart';
 import '../api/api_exception.dart';
 import '../models/user.dart';
@@ -18,6 +20,7 @@ import '../services/api_health_service.dart';
 import '../services/auth_service.dart';
 import '../services/mobile_production_lifecycle_service.dart';
 import '../services/mobile_production_api_service.dart';
+import '../services/mobile_production_conflict_review_service.dart';
 import '../services/production_prefetch_service.dart';
 import '../services/production_inventory_snapshot_service.dart';
 import '../services/provisional_inventory_service.dart';
@@ -57,6 +60,7 @@ class _OfflineRuntimeState extends State<OfflineRuntime>
   late final ProvisionalInventoryProvider _provisionalInventory;
   late final MobileProductionSync _lifecycleSync;
   late final MobileProductionApiService _lifecycleApi;
+  late final MobileProductionConflictReviewService _conflictReview;
   List<MobileProductionBatch> _previousBatches = const [];
   List<OfflineOperation> _previousQueue = const [];
 
@@ -98,10 +102,17 @@ class _OfflineRuntimeState extends State<OfflineRuntime>
       provisionalInventory: provisional,
     );
     _mobileProduction = MobileProductionProvider(
+      capabilities: ProductionLifecycleCapabilities.rollout,
       lifecycle: productionLifecycle,
       onRecorded: () => unawaited(_checkNewLifecycleRecord()),
     );
     _lifecycleApi = MobileProductionApiService(api: profile.apiClient);
+    _conflictReview = MobileProductionConflictReviewService(
+      store: journal,
+      api: _lifecycleApi,
+      authorize: (owner) => _sync.authorize(owner),
+      online: () => mounted && _sync.connection == OfflineConnection.online,
+    );
     _lifecycleSync = MobileProductionSync(
       journal: journal,
       api: _lifecycleApi,
@@ -138,6 +149,8 @@ class _OfflineRuntimeState extends State<OfflineRuntime>
       reads: reads,
 
       requireQueuedPreconditions: true,
+      allowNewLegacyProduction:
+          !ProductionLifecycleCapabilities.controlledRollout,
 
       productionHealth: health.check,
 
@@ -196,8 +209,13 @@ class _OfflineRuntimeState extends State<OfflineRuntime>
     _productionOffline = ProductionOfflineProvider(
       prefetch: _productionPrefetch,
       authorize: _sync.authorize,
-      onInventoryRefresh: (owner, token) =>
-          unawaited(_provisionalInventory.download(owner, token)),
+      onInventoryRefresh: (owner, token) async {
+        if (!await _provisionalInventory.download(owner, token)) {
+          throw const ApiException(
+            'FeedTrack could not verify production inventory. Refresh and try again.',
+          );
+        }
+      },
       onInventoryCleared: () => unawaited(_provisionalInventory.reload()),
     );
 
@@ -333,6 +351,10 @@ class _OfflineRuntimeState extends State<OfflineRuntime>
 
       Provider<ProductionPrefetchService>.value(value: _productionPrefetch),
       Provider<MobileProductionApiService>.value(value: _lifecycleApi),
+
+      Provider<MobileProductionConflictReviewService>.value(
+        value: _conflictReview,
+      ),
 
       ChangeNotifierProvider<OfflineSync>.value(value: _sync),
       ChangeNotifierProvider<ProductionOfflineProvider>.value(

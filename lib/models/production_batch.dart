@@ -8,9 +8,11 @@ class ProductionBatch {
       producerName = json['producer_name'] as String?,
       feedName = json['feed_name'] as String?,
       category = json['category'] as String?,
-      weightKg = json['total_weight'].toString(),
-      fullSacks = int.parse(json['full_sacks'].toString()),
-      remainingKg = json['remaining_kg'].toString(),
+      weightKg = json['total_weight']?.toString(),
+      fullSacks = json['full_sacks'] == null
+          ? null
+          : int.parse(json['full_sacks'].toString()),
+      remainingKg = json['remaining_kg']?.toString(),
       status = json['status'] as String,
       plannedKg = json['target_quantity']?.toString(),
       inputKg = json['actual_input_kg']?.toString(),
@@ -42,9 +44,9 @@ class ProductionBatch {
   final String? producerName;
   final String? feedName;
   final String? category;
-  final String weightKg;
-  final int fullSacks;
-  final String remainingKg;
+  final String? weightKg;
+  final int? fullSacks;
+  final String? remainingKg;
   final String status;
   final String? plannedKg;
   final String? inputKg;

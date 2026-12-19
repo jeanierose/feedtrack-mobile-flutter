@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import '../models/mobile_production_batch.dart';
 import '../models/mobile_production_operation.dart';
+import '../models/mobile_production_conflict_review.dart';
 import '../models/mobile_production_status.dart';
 import '../models/user.dart';
 import 'offline_lock.dart' if (dart.library.js_interop) 'offline_lock_web.dart';
@@ -157,6 +158,220 @@ class MobileProductionStore {
         return result;
       });
 
+  String _reviewKey(String operationUuid) =>
+      'production_conflict_review_v1:$operationUuid';
+
+  Future<MobileProductionConflictReview?> _readReview(
+    _Account account,
+    MobileProductionOperation operation,
+  ) async {
+    _check(account);
+
+    final key = _reviewKey(operation.operationUuid);
+    final Map<String, Json?> records;
+
+    try {
+      records = await reads.store.storage.keyedRows(
+        OfflineTable.metadata,
+        account.scope,
+      );
+    } catch (_) {
+      _check(account);
+      throw _journalUnavailable;
+    }
+
+    _check(account);
+
+    // A missing record is different from an existing
+    // record whose JSON could not be decoded.
+    if (!records.containsKey(key)) {
+      return null;
+    }
+
+    final row = records[key];
+
+    if (row == null) {
+      throw _review;
+    }
+
+    if (row['storage_version'] != 1 ||
+        row['account_scope'] != account.scope ||
+        row['operation_uuid'] != operation.operationUuid) {
+      throw _review;
+    }
+
+    try {
+      return MobileProductionConflictReview.parse(row['response'], operation);
+    } on FormatException {
+      throw _review;
+    } on TypeError {
+      throw _review;
+    }
+  }
+
+  Future<MobileProductionConflictReview?> conflictReview(
+    String operationUuid,
+  ) async {
+    final account = _account();
+
+    if (!isMobileProductionUuid(operationUuid)) {
+      throw _review;
+    }
+
+    final journal = await _read(account);
+
+    _check(account);
+
+    final operation = journal.operations[operationUuid];
+
+    if (operation == null) {
+      return null;
+    }
+
+    _requireHealthy(journal, operation.clientBatchUuid);
+
+    final result = await _readReview(account, operation);
+
+    _check(account);
+
+    return result;
+  }
+
+  Future<MobileProductionConflictReview> saveConflictReview(
+    MobileProductionOperation original,
+    MobileProductionConflictReview incoming, {
+    required int accountGeneration,
+  }) async {
+    final account = _account();
+
+    if (account.generation != accountGeneration ||
+        original.accountScope != account.scope ||
+        incoming.accountScope != account.scope) {
+      throw _accountChanged;
+    }
+
+    late MobileProductionConflictReview result;
+
+    await _locked(account, () async {
+      final journal = await _read(account);
+
+      _check(account);
+
+      _requireHealthy(journal, original.clientBatchUuid);
+
+      final operation = journal.operations[original.operationUuid];
+
+      if (operation == null ||
+          !operation.sameRequest(original) ||
+          operation.deliveryStatus !=
+              MobileProductionOperationStatus.requiresReview ||
+          operation.delivery.serverResponse == null) {
+        throw _review;
+      }
+
+      final MobileProductionConflictReview verified;
+
+      try {
+        verified = MobileProductionConflictReview.parse(
+          incoming.toJson(),
+          operation,
+        );
+      } on FormatException {
+        throw _review;
+      } on TypeError {
+        throw _review;
+      }
+
+      final previous = await _readReview(account, operation);
+
+      if (previous != null) {
+        // A stale response must not overwrite a newer review.
+        if (verified.revision < previous.revision) {
+          result = previous;
+          return;
+        }
+
+        // Identical revisions must contain identical evidence.
+        if (verified.revision == previous.revision) {
+          if (!sameReviewJson(previous.toJson(), verified.toJson())) {
+            throw _review;
+          }
+
+          result = previous;
+          return;
+        }
+
+        // Terminal decisions must never be silently replaced.
+        if (previous.isRejected || previous.isResolved) {
+          throw _review;
+        }
+
+        if (previous.reviewedAt != null &&
+            verified.reviewedAt != null &&
+            verified.reviewedAt!.isBefore(previous.reviewedAt!)) {
+          throw _review;
+        }
+
+        if (verified.resolutionUuid != null &&
+            verified.resolutionUuid == previous.resolutionUuid) {
+          throw _review;
+        }
+      }
+
+      final key = _reviewKey(operation.operationUuid);
+
+      final data = <String, Object?>{
+        'storage_version': 1,
+        'account_scope': account.scope,
+        'operation_uuid': operation.operationUuid,
+        'response': verified.toJson(),
+      };
+
+      _check(account);
+
+      try {
+        await reads.store.storage.write(
+          OfflineTable.metadata,
+          account.scope,
+          key,
+          data,
+        );
+
+        _check(account);
+
+        final persisted = await reads.store.storage.read(
+          OfflineTable.metadata,
+          account.scope,
+          key,
+        );
+
+        _check(account);
+
+        if (persisted == null || !sameReviewJson(persisted, data)) {
+          throw _writeFailed;
+        }
+
+        final confirmed = await _readReview(account, operation);
+
+        if (confirmed == null ||
+            !sameReviewJson(confirmed.toJson(), verified.toJson())) {
+          throw _writeFailed;
+        }
+
+        result = confirmed;
+      } on MobileProductionException {
+        rethrow;
+      } catch (_) {
+        _check(account);
+        throw _writeFailed;
+      }
+    });
+
+    _check(account);
+
+    return result;
+  }
+
   Future<T> _forAccount<T>(T Function(_Journal) read) async {
     final account = _account();
     final journal = await _read(account);
@@ -214,7 +429,11 @@ class MobileProductionStore {
         );
       }
       if (next.action.previousStatus != existing?.batch.localStatus ||
-          existing?.batch.requiresReview == true) {
+          existing?.batch.requiresReview == true ||
+          existing?.operations.any(
+                (operation) => operation.hasEffectiveApplication,
+              ) ==
+              true) {
         throw const MobileProductionException(
           'invalid_transition',
           'This production action is unavailable in the current batch state.',
@@ -267,6 +486,24 @@ class MobileProductionStore {
           jsonEncode(replacement.delivery.toJson())) {
         return;
       }
+
+      final recordedConflict =
+          original.deliveryStatus ==
+              MobileProductionOperationStatus.requiresReview &&
+          original.delivery.serverResponse != null &&
+          const {
+            'insufficient_raw_material_stock',
+            'lifecycle_validation_failed',
+            'required_record_unavailable',
+          }.contains(original.delivery.conflictCode);
+
+      if (recordedConflict) {
+        throw const MobileProductionException(
+          'immutable_conflict_receipt',
+          'A recorded server conflict must be resolved through management review.',
+        );
+      }
+
       if (original.syncStatus == MobileProductionOperationStatus.applied ||
           replacement.delivery.attempts < original.delivery.attempts ||
           (expected != null &&
@@ -364,13 +601,38 @@ class MobileProductionStore {
       }
       try {
         if (row == null) throw const FormatException('Unreadable journal row.');
-        final operation = MobileProductionOperation.fromJson(row);
+        var operation = MobileProductionOperation.fromJson(row);
         if (operation.accountScope != account.scope ||
             _key(operation) != entry.key) {
           throw const FormatException(
             'Journal identity does not match its stored key.',
           );
         }
+
+        if (operation.deliveryStatus ==
+                MobileProductionOperationStatus.requiresReview &&
+            operation.delivery.serverResponse != null) {
+          try {
+            final review = await _readReview(account, operation);
+
+            _check(account);
+
+            if (review?.hasEffectiveReceipt == true) {
+              operation = operation.withEffectiveReview(review!);
+            }
+          } on MobileProductionException catch (failure) {
+            _check(account);
+
+            if (failure.code == 'account_changed') {
+              rethrow;
+            }
+
+            throw const FormatException(
+              'Stored conflict review could not be verified.',
+            );
+          }
+        }
+
         final duplicate = operations[operation.operationUuid];
         if (duplicate != null) {
           damagedBatches.add(duplicate.clientBatchUuid);

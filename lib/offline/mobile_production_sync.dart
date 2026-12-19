@@ -90,7 +90,7 @@ class MobileProductionSync extends ChangeNotifier {
   DateTime? get lastBusinessConfirmation {
     DateTime? last;
     for (final operation in operations) {
-      final time = operation.delivery.serverAppliedAt;
+      final time = operation.effectiveServerAppliedAt;
       if (time != null && (last == null || time.isAfter(last))) last = time;
     }
     return last;
@@ -103,11 +103,7 @@ class MobileProductionSync extends ChangeNotifier {
     for (final batch
         in _recovered?.operationsByBatch.values ??
             const <List<MobileProductionOperation>>[]) {
-      final head = batch
-          .where(
-            (op) => op.syncStatus != MobileProductionOperationStatus.applied,
-          )
-          .firstOrNull;
+      final head = _head(batch);
       final time = head?.delivery.nextAttempt;
       if (head?.syncStatus == MobileProductionOperationStatus.pending &&
           time != null &&
@@ -359,9 +355,21 @@ class MobileProductionSync extends ChangeNotifier {
 
   static MobileProductionOperation? _head(
     List<MobileProductionOperation> operations,
-  ) => operations
-      .where((op) => op.syncStatus != MobileProductionOperationStatus.applied)
-      .firstOrNull;
+  ) {
+    // Temporary rollout protection:
+    // Do not deliver dependent operations following a
+    // management-effective creation until rollout is enabled.
+    if (operations.any((operation) => operation.hasEffectiveApplication)) {
+      return null;
+    }
+
+    return operations
+        .where(
+          (operation) =>
+              operation.syncStatus != MobileProductionOperationStatus.applied,
+        )
+        .firstOrNull;
+  }
 
   static MobileProductionServerRecord? _verifiedPrefix(
     List<MobileProductionOperation> batch,
@@ -373,7 +381,7 @@ class MobileProductionSync extends ChangeNotifier {
         throw invalidProductionResponse;
       }
       record = MobileProductionSyncResponse.parse(
-        operation.delivery.serverResponse,
+        operation.effectiveServerResponse,
         operation,
         replayed: false,
         creation: batch.first,
@@ -394,7 +402,9 @@ class MobileProductionSync extends ChangeNotifier {
           operation.operationUuid;
 
   bool _eligible(MobileProductionOperation? op, String? manual) {
-    if (op == null) return false;
+    if (op == null || op.hasEffectiveApplication) {
+      return false;
+    }
     final d = op.delivery;
     return switch (d.status) {
       MobileProductionOperationStatus.pending =>

@@ -97,7 +97,8 @@ class MobileProductionLifecycleService {
       final reads = store.reads;
       final scope = reads.scope!;
       final generation = reads.generation;
-      final verify = reads.verifyOfflineProduction;
+      final verify =
+          reads.verifySelectedProduction ?? reads.verifyOfflineProduction;
       final ready =
           verify != null && await verify(request.feed.id, formula.id, revision);
       if (reads.scope != scope || reads.generation != generation) {
@@ -291,7 +292,7 @@ class MobileProductionLifecycleService {
     String revision,
   ) async {
     final request = RequestOptions(
-      baseUrl: AppConfig.apiBaseUrl.trim(),
+      baseUrl: AppConfig.requestBaseUrl,
       path: '/feed-formulas/$feedId',
       queryParameters: {'formula_id': formulaId},
     );

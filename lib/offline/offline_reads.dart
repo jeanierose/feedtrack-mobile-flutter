@@ -17,6 +17,7 @@ class OfflineReads {
   String? scope;
   int generation = 0;
   bool offline = false;
+  bool backendReachable = false;
   bool? networkAvailable;
   DateTime? lastCachedRead;
   DateTime? lastValidatedSnapshot;
@@ -26,6 +27,57 @@ class OfflineReads {
   void Function(String scope, bool saved)? onProductionCacheChange;
   Future<bool> Function(int feedId, int formulaId, String revision)?
   verifyOfflineProduction;
+  Future<bool> Function(int feedId, int formulaId, String revision)?
+  verifySelectedProduction;
+
+  Future<bool> verifySavedFormulation(
+    int feedId,
+    int formulaId,
+    String revision,
+  ) async {
+    final owner = scope;
+    final current = generation;
+    if (owner == null) return false;
+    final catalog = RequestOptions(
+      baseUrl: AppConfig.requestBaseUrl,
+      path: '/feeds',
+    );
+    final details = RequestOptions(
+      baseUrl: AppConfig.requestBaseUrl,
+      path: '/feed-formulas/$feedId',
+      queryParameters: {'formula_id': formulaId},
+    );
+    final feeds = await cached(
+      catalog,
+      catalog.uri.toString(),
+      owner,
+      announce: false,
+    );
+    final formula = await cached(
+      details,
+      details.uri.toString(),
+      owner,
+      announce: false,
+    );
+    if (scope != owner ||
+        generation != current ||
+        feeds == null ||
+        formula == null) {
+      return false;
+    }
+    try {
+      return ApiResponse.decodeList(
+            feeds.data,
+            FeedProduct.fromJson,
+          ).any((product) => product.id == feedId) &&
+          FeedFormula.fromJson(ApiResponse.readDataObject(formula.data))
+                  .version ==
+              revision;
+    } catch (_) {
+      return false;
+    }
+  }
+
   final _formulationAuthority = <String, Object?>{};
 
   static const _liveKey = #feedtrackLive;

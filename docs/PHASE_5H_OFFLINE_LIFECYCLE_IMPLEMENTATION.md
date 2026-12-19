@@ -437,3 +437,406 @@ Remaining checks include browser offline restart, reconnect, missing-snapshot re
 ### Continuation checkpoint
 
 Phase 5H.7 implementation and automated verification are complete. Standard Create, Start, Finish, Complete, and Cancel remain gated. Authorized conflict reconciliation, physical production policy, and the transition from legacy entry remain rollout requirements. The next implementation checkpoint is **Phase 5H.8.1, Authorized Production Conflict Reconciliation Architecture and Audit Contract**.
+
+## Phase 5H.8.1–5H.8.2 — Recovered conflict review foundation
+
+Recovered seven unfinished backend and React files from the Codex temporary workspace `.dart_tool/phase5h8/backend` and integrated them manually into the Laravel application.
+
+Implemented the append-only `mobile_production_conflict_reviews` audit table, MobileProductionConflictReview model, MobileProductionConflictReviewService, ProductionConflictReviewController, management review pages, and account-scoped mobile review endpoint.
+
+Added conflictReviews and currentConflictReview relationships to MobileProductionOperation.
+
+The original synchronization conflict receipt, operation payload, operation identity, and production inventory effects remain unchanged by review decisions.
+
+Supported review states are Open, Under Review, and Awaiting Information. Review revision checking prevents stale decisions. Review reasons and reviewer identities are preserved.
+
+Verification:
+
+- ProductionConflictReviewTest: 2 passed, 63 assertions.
+- UnifiedWebAuthenticationTest: 14 passed, 240 assertions.
+- Lifecycle and authoritative inventory regression: 48 passed, 767 assertions.
+- Combined verification: 64 tests, 1,070 assertions.
+
+Corrected the authorization test to follow existing FeedTrack platform restrictions. Mobile-only accounts are logged out of web sessions and redirected to login.
+
+The underlying HTTP 403 authorization behavior is verified directly. The previously observed forbidden-response rendering exception remains a separate diagnostic limitation.
+
+Operational database migration has not been executed. Standard mobile lifecycle mutations remain gated.
+
+Authorized rejection, stable resolution identifiers, effective business application, and Flutter review retrieval remain pending.
+
+## Phase 5H.8.3A — Business Office Head read-only authorization
+
+Implemented separate canView and canReview authorization methods in MobileProductionConflictReviewService.
+
+Approved Department Head and Business Office Head accounts can access conflict listings, original operation evidence, conflict details, and review history.
+
+Only the Department Head can record review decisions. Business Office Head receives an empty allowedStates array and cannot submit review mutations through either the web endpoint or direct service invocation.
+
+Production Staff retains account-scoped mobile review access. Cashier and other unauthorized accounts remain restricted.
+
+Updated web route middleware, controller authorization, React review presentation, and regression tests.
+
+Verification:
+
+- ProductionConflictReviewTest: 3 passed, 92 assertions.
+- TypeScript verification: passed.
+- Previous UnifiedWebAuthenticationTest: 14 passed, 240 assertions.
+- Previous production lifecycle and inventory regression: 48 passed, 767 assertions.
+
+The initial Git diff check identified trailing whitespace at routes/web.php line 201.
+
+No operational database migration or Flutter source modification was required. Standard lifecycle mutations remain gated.
+
+Next checkpoint: Phase 5H.8.3B — Authorized Conflict Rejection.
+
+## Phase 5H.8.3D.1 — Shared Production Execution Logic
+
+Extracted the existing mobile production lifecycle execution logic into a private executeOperation method within MobileProductionSyncService.
+
+The extracted method uses the persisted original operation action and payload and delegates authoritative business operations to ProductionLifecycleService.
+
+Preserved device timestamp validation, deterministic production submission tokens, production ownership restrictions, lifecycle state validation, and transaction rollback boundaries.
+
+Ordinary synchronization continues to record its original operation receipts and applied sequence through the existing workflow.
+
+No authorized reevaluation endpoint or additional inventory-affecting operation was introduced.
+
+Verification:
+
+- MobileProductionLifecycleSyncTest: 22 passed, 269 assertions.
+- Combined production, inventory, synchronization, and conflict review regression: 58 passed, 991 assertions.
+- Git diff inspected for shared execution refactoring.
+
+Standard mobile lifecycle mutations remain gated. Operational database migrations remain pending.
+
+Next checkpoint: Phase 5H.8.3D.2 — Effective Application Audit Fields.
+
+## Phase 5H.8.3D.3B — Reevaluation Eligibility Checks
+
+Implemented MobileProductionReevaluationEligibility as a read-only eligibility validation service for authorized production conflict reevaluation.
+
+Restricted the initial reevaluation scope to original Create operations with the structured insufficient_raw_material_stock conflict code.
+
+Required approved Department Head authorization, approved original Production Staff ownership, matching operation and batch identities, sequence 1, unapplied batch mapping, eligible management review state, valid original conflict receipt, and absence of an existing effective application.
+
+Rejected historical generic conflicts, unsupported lifecycle actions, invalid sequences, inactive owners, rejected reviews, missing receipts, and mismatched operation identities.
+
+Added 14 eligibility tests, including verification that eligibility checking does not modify original operations, batch mappings, review records, production records, or inventory.
+
+Verification:
+
+- ProductionReevaluationEligibilityTest: 14 passed, 19 assertions.
+- Combined Laravel regression: 75 passed, 1,035 assertions.
+- Git diff check: passed with exit code 0.
+
+No production execution or effective application was enabled.
+
+Next checkpoint: Phase 5H.8.3D.3C.1 — Transactional Reevaluation Preparation and Integrity Checks.
+
+## Phase 5H.8.3D.3C.1 — Transactional Reevaluation Preparation
+
+Implemented transactional reevaluation preparation and a read-only preflight method within MobileProductionSyncService.
+
+Added fresh reviewer and original owner authorization checks, deterministic account locking order, batch mapping locks, original operation locks, current review revision validation, original request hash integrity verification, device timestamp validation, and deterministic central submission identity collision protection.
+
+Reused the existing production reevaluation eligibility service and extracted the deterministic production submission token into a reusable method.
+
+Added six feature tests using actual synchronization-generated insufficient-stock conflicts.
+
+Verification, as confirmed by local testing:
+
+- Transactional preflight tests: 6 passed.
+- Complete mobile production synchronization suite: 28 passed.
+- Combined Laravel regression: 81 passed.
+
+Preflight does not execute production, reserve inventory, modify original conflict evidence, or advance the effective applied sequence.
+
+No operational reevaluation endpoint has been enabled.
+
+Next checkpoint: Phase 5H.8.3D.3C.2 — Atomic Production Application.
+
+## Milestone 1 — Backend Conflict Resolution
+
+**Coverage:** Phases 5H.8.3D.3C.2 through 5H.8.3D.6
+**Verification date:** December 15, 2026
+**Status:** Implemented and verified in isolated SQLite testing; operational activation pending.
+
+### Completed implementations
+
+- Atomic application of eligible insufficient-stock production creation conflicts.
+- Preservation of original operation payloads and conflict receipts.
+- Separate effective application receipts.
+- Durable failed reevaluation audit events.
+- Transactional rollback of unsuccessful production applications.
+- Idempotent replay of successful and unsuccessful reevaluation requests.
+- Subsequent reevaluation using a new resolution UUID and current review revision.
+- Cross-operation and cross-reviewer resolution identity protection.
+- Authorized Department Head reevaluation endpoint restricted to the testing environment.
+- Preservation of the temporary dependent-operation reconciliation gate.
+
+### Verification results
+
+- Atomic application checkpoint: 7 tests passed, 104 assertions.
+- Combined regression: 91 tests passed, 1,233 assertions.
+- Failed tests: 0.
+- Regression execution time: 81.12 seconds.
+- Git diff verification: exit code 0.
+
+### Remaining limitations
+
+- MySQL concurrency verification remains pending.
+- Comprehensive endpoint authorization verification remains pending.
+- Effective receipt and inventory snapshot integration is not yet complete.
+- Flutter effective receipt reconciliation is not yet implemented.
+- Operational endpoint activation and dependent-operation gate removal remain prohibited until integration requirements are satisfied.
+- Existing general activity logging remains best-effort; conflict review events provide durable audit evidence.
+
+### Next milestone
+
+Milestone 2 — Effective Receipt and Inventory Integration (Phase 5H.8.4).
+
+## Milestone 2 — Effective Receipt and Inventory Integration
+
+**Coverage:** Phase 5H.8.4
+**Verification date:** December 15, 2026
+**Status:** Implemented and verified in isolated SQLite testing.
+
+### Completed implementations
+
+- Effective operation status recognition.
+- Separate effective receipt serialization.
+- Account-scoped effective receipt retrieval.
+- Effective application recognition in mobile production history.
+- Effective application integration with authoritative inventory snapshots.
+- Applied sequence consistency validation.
+- Effective predecessor timestamp validation implementation.
+- Original conflict receipt and replay preservation.
+- Continued protection of dependent operations pending mobile reconciliation.
+
+### Verification results
+
+- Combined regression: 94 tests passed.
+- Assertions: 1,292.
+- Failed tests: 0.
+- Regression execution time: 101.82 seconds.
+- Git diff verification: exit code 0.
+
+### Remaining limitations
+
+- Flutter effective receipt reconciliation remains pending.
+- Dependent synchronization gate remains active.
+- Management reevaluation endpoint remains restricted to testing.
+- Effective predecessor behavior following gate removal requires verification.
+- MySQL concurrency and physical Android integration testing remain pending.
+
+### Next milestone
+
+Milestone 3 — Management Web Interface (Phases 5H.8.5–5H.8.6).
+
+## Milestone 3 — Management Web Interface
+
+**Verification date:** December 16, 2026
+
+**Status:** Backend implementation and regression verification completed. Final frontend verification pending.
+
+### Implemented functionality
+
+- Production Conflict Review navigation.
+- Database-backed conflict summary counts.
+- Search and latest review state filtering.
+- Responsive conflict history listing.
+- Enhanced original production request and conflict response presentation.
+- Separate effective application evidence.
+- Management review audit timeline.
+- Failed reevaluation error presentation.
+- Department Head review authorization.
+- Business Office Head read-only access.
+- Preservation of original operation identity and review submission retry protection.
+
+### Database implementation
+
+The three conflict review migrations were applied to the local MySQL database, and the conflict management page was confirmed accessible.
+
+### Verification results
+
+- Automated regression tests: 96 passed.
+- Assertions: 1,412.
+- Failed tests: 0.
+- Execution duration: 115.35 seconds.
+- Testing environment: SQLite in-memory.
+- Git diff check: Exit code 0.
+
+### Remaining restrictions
+
+- Operational reevaluation remains disabled.
+- Dependent synchronization safety restrictions remain active.
+- Flutter effective receipt reconciliation is not yet implemented.
+- Full MySQL concurrency and mobile integration testing remain pending.
+- Final TypeScript and populated conflict detail browser verification remain pending.
+
+### Next milestone
+
+Milestone 4 — Flutter Conflict Review and Effective Receipt Reconciliation.
+
+## Milestone 4-A — Mobile Conflict Review API and Local Persistence
+
+**Verification date:** December 16, 2026
+
+**Status:** Implemented; initial targeted automated verification passed.
+
+### Implemented functionality
+
+- Mobile production conflict review response model.
+- Management review state and outcome validation.
+- Original conflict receipt identity verification.
+- Separate effective application receipt validation.
+- Authenticated, live-only conflict review retrieval.
+- Account-scoped persistent review metadata.
+- Review revision ordering and stale response protection.
+- Same-revision evidence consistency validation.
+- Terminal review state protection.
+- Original production journal preservation.
+
+### Verification results
+
+- Targeted Flutter tests: 10 passed.
+- Failed tests: 0.
+- Execution duration: approximately 38 seconds.
+- Existing local database schema preserved.
+- No additional dependencies introduced.
+
+### Remaining restrictions
+
+Management review retrieval does not yet modify the effective applied sequence of the local production journal. Dependent production operations remain blocked, and operational reevaluation remains disabled.
+
+Live API integration, account-switching behavior, storage failure recovery, inventory reconciliation, and consolidated Flutter regression remain subject to further verification.
+
+### Next implementation
+
+Milestone 4-B — Effective Receipt, Journal, and Inventory Reconciliation.
+
+## Milestone 4-A — Mobile Conflict Review API and Local Persistence
+
+**Verification date:** December 16, 2026
+
+**Status:** Implemented; initial targeted automated verification passed.
+
+### Implemented functionality
+
+- Mobile production conflict review response model.
+- Management review state and outcome validation.
+- Original conflict receipt identity verification.
+- Separate effective application receipt validation.
+- Authenticated, live-only conflict review retrieval.
+- Account-scoped persistent review metadata.
+- Review revision ordering and stale response protection.
+- Same-revision evidence consistency validation.
+- Terminal review state protection.
+- Original production journal preservation.
+
+### Verification results
+
+- Targeted Flutter tests: 10 passed.
+- Failed tests: 0.
+- Execution duration: approximately 38 seconds.
+- Existing local database schema preserved.
+- No additional dependencies introduced.
+
+### Remaining restrictions
+
+Management review retrieval does not yet modify the effective applied sequence of the local production journal. Dependent production operations remain blocked, and operational reevaluation remains disabled.
+
+Live API integration, account-switching behavior, storage failure recovery, inventory reconciliation, and consolidated Flutter regression remain subject to further verification.
+
+### Next implementation
+
+Milestone 4-B — Effective Receipt, Journal, and Inventory Reconciliation.
+
+## Milestone 4-B — Effective Receipt, Journal, and Inventory Reconciliation
+
+**Verification date:** December 16, 2026
+
+**Status:** Implemented; targeted and consolidated automated regression verification passed.
+
+### Implemented functionality
+
+- Effective application recognition from persisted management review metadata.
+- Preservation of original operation requests and conflict responses.
+- Separate recognition of effective server responses and application timestamps.
+- Reconstruction of the effective applied production sequence.
+- Recovery of verified effective application evidence.
+- Protection against duplicate journal operations.
+- Repeated management review retrieval support.
+- Rejection and terminal decision protection.
+- Effective predecessor receipt verification.
+- Inventory snapshot evidence validation for management-effective production creation.
+- Temporary restrictions on dependent production actions and synchronization.
+- Conflict review service registration in the Flutter runtime.
+
+### Verification results
+
+- Targeted conflict review tests: 16 passed.
+- Consolidated Flutter regression: 116 passed.
+- Regression test suites: 11.
+- Failed tests: 0.
+- Targeted execution duration: approximately 10 seconds.
+- Consolidated execution duration: approximately 80 seconds.
+- Git diff check: Exit code 0.
+- Existing local database schema preserved.
+- No additional dependencies introduced.
+
+### Remaining restrictions
+
+Operational reevaluation and dependent operation release remain restricted until integration and rollout verification is completed.
+
+Dedicated effective-receipt inventory scenarios, live API compatibility, account-switching protection, persistence failure recovery, and physical Android device verification remain pending.
+
+### Next implementation
+
+Milestone 4-C — Mobile Conflict Review Interface and Consolidated Testing.
+
+## Milestone 4-C — Mobile Conflict Review Interface and Consolidated Testing
+
+**Verification date:** December 16, 2026
+
+**Status:** Implemented; targeted and consolidated automated regression verification passed.
+
+### Implemented functionality
+
+- Management review panel within the production lifecycle details screen.
+- Display of previously persisted management review evidence.
+- Authenticated retrieval of updated management review decisions.
+- Management review state and revision presentation.
+- Separate presentation of original conflict and effective application receipts.
+- Local production journal refresh following management review retrieval.
+- Inventory reconciliation refresh following effective application.
+- Continued restrictions on dependent production lifecycle actions.
+- Review retrieval progress and error feedback.
+
+### Inventory safety verification
+
+- Prevention of duplicate reservations following effective application.
+- Protection against snapshots missing effective application evidence.
+- Protection against mismatched central production identity.
+- Protection against inventory snapshots predating effective application.
+
+### Verification results
+
+- Targeted conflict review tests: 20 passed.
+- Consolidated Flutter regression: 167 passed.
+- Regression test suites: 14.
+- Failed tests: 0.
+- Consolidated execution duration: approximately 223 seconds.
+- Existing local database schema preserved.
+- No additional dependencies introduced.
+
+### Remaining verification
+
+Standalone interface static analysis, dedicated conflict review panel interaction tests, live API compatibility, account-switching protection, persistence failure recovery, MySQL concurrency, and physical Android integration remain subject to verification.
+
+Operational reevaluation and dependent synchronization restrictions remain enabled.
+
+### Next implementation
+
+Milestone 5 — End-to-End Integration, Safety Verification, and Operational Rollout.

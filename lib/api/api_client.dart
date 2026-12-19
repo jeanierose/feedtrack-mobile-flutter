@@ -60,7 +60,7 @@ class ApiClient {
     Duration requestTimeout = const Duration(seconds: 15),
   }) {
     final tokenStorage = storageService ?? StorageService();
-    final url = AppConfig.apiBaseUrl.trim();
+    final url = AppConfig.requestBaseUrl;
 
     dio = Dio(
       BaseOptions(
@@ -217,7 +217,7 @@ class ApiClient {
           } else if (reads != null &&
               OfflineReads.transportError(error) &&
               extra['liveOnly'] != true) {
-            reads.onTransportFailure?.call();
+            if (error.response == null) reads.onTransportFailure?.call();
             final owner = extra['cacheScope'] as String?;
             final key = extra['cacheKey'] as String?;
             if (owner != null && key != null) {

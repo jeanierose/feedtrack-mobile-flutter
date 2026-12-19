@@ -14,6 +14,7 @@ import '../../models/mobile_production_requests.dart';
 import '../../models/mobile_production_status.dart';
 import '../../models/production_quantities.dart';
 import '../../models/transaction_requests.dart';
+import '../../offline/offline_reads.dart';
 import '../../providers/feed_provider.dart';
 import '../../providers/mobile_production_provider.dart';
 import '../../providers/production_offline_provider.dart';
@@ -70,6 +71,7 @@ class _CreateProductionBatchFormState extends State<CreateProductionBatchForm> {
   int _request = 0;
   bool _loading = false;
   bool _verified = false;
+  DateTime? _verifiedAt;
   bool _reloadRequired = false;
   bool _checking = false;
   bool _quantityEdited = false;
@@ -126,16 +128,24 @@ class _CreateProductionBatchFormState extends State<CreateProductionBatchForm> {
   bool _knownChanged(FeedFormula? formula) {
     if (formula == null) return false;
     final readiness = widget.readiness?.state;
-    if (readiness?.cacheVerified != true) return false;
+    final downloaded = readiness?.lastSuccessfulDownload;
+    if (readiness?.cacheVerified != true ||
+        downloaded == null ||
+        _verifiedAt == null ||
+        !downloaded.isAfter(_verifiedAt!)) {
+      return false;
+    }
     return readiness!.formulations[formula.feedId]?[formula.id] !=
         formula.version;
   }
 
   bool _isVerified(FeedFormula? formula) =>
-      _verified &&
-      !_reloadRequired &&
-      !_knownChanged(formula) &&
-      (widget.readiness == null || widget.readiness!.state?.isReady == true);
+      _verified && !_reloadRequired && !_knownChanged(formula);
+
+  Future<T> _readFormulation<T>(Future<T> Function() read) =>
+      widget.readiness?.canFetchLive == true
+      ? OfflineReads.live(() => OfflineReads.verifyWrites(read))
+      : read();
 
   void _clearFormula() {
     _request++;
@@ -194,7 +204,9 @@ class _CreateProductionBatchFormState extends State<CreateProductionBatchForm> {
       _options = const [];
     });
     try {
-      final options = await widget.formulas.getOptions(feed.id);
+      final options = await _readFormulation(
+        () => widget.formulas.getOptions(feed.id),
+      );
       if (!_current(request)) return;
       final matching = options
           .where((item) => item.id == preferred)
@@ -222,17 +234,27 @@ class _CreateProductionBatchFormState extends State<CreateProductionBatchForm> {
       _submissionError = null;
     });
     try {
-      final formula = await widget.formulas.getFormula(
-        feed.id,
-        formulaId: option.id,
-        expectedOption: option,
+      final formula = await _readFormulation(
+        () => widget.formulas.getFormula(
+          feed.id,
+          formulaId: option.id,
+          expectedOption: option,
+        ),
       );
       if (!_current(request)) return;
-      final verified = await widget.production.verifyFormulation(formula);
+      var verified = await widget.production.verifyFormulation(formula);
+      if (!verified &&
+          _current(request) &&
+          widget.readiness?.canFetchLive == true) {
+        await _readFormulation(widget.feeds.feedService.getFeeds);
+        if (!_current(request)) return;
+        verified = await widget.production.verifyFormulation(formula);
+      }
       if (!_current(request)) return;
       setState(() {
         _formula = formula;
         _verified = verified;
+        _verifiedAt = verified ? (widget.now ?? DateTime.now)() : null;
         _loading = false;
       });
     } on ApiException catch (failure) {
@@ -252,7 +274,7 @@ class _CreateProductionBatchFormState extends State<CreateProductionBatchForm> {
           ? _stale
           : failure.statusCode == 404
           ? _noFormula
-          : failure.transportFailure
+          : failure.transportFailure && widget.readiness?.canFetchLive != true
           ? _unverified
           : failure.message;
     });
@@ -324,10 +346,12 @@ class _CreateProductionBatchFormState extends State<CreateProductionBatchForm> {
       remarks: _remarks.text.isEmpty ? null : _remarks.text,
     );
     await _perform(() async {
-      await widget.formulas.verifyForProduction(
-        feed.id,
-        formula,
-        formulaId: formula.id,
+      await _readFormulation(
+        () => widget.formulas.verifyForProduction(
+          feed.id,
+          formula,
+          formulaId: formula.id,
+        ),
       );
       if (!mounted || !_active) return null;
       if (!_isVerified(formula)) {
@@ -351,6 +375,11 @@ class _CreateProductionBatchFormState extends State<CreateProductionBatchForm> {
         action: 'Record Pending Batch',
       );
       if (!_active || !confirmed) return null;
+      final readiness = widget.readiness;
+      if (readiness?.canFetchLive == true) {
+        await readiness!.refreshAllocation();
+      }
+      if (!_active) return null;
       if (!_isVerified(formula)) {
         throw const MobileProductionException(
           'production_refresh_required',

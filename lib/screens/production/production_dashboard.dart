@@ -7,6 +7,7 @@ import '../../app/dashboard_page_chrome.dart';
 import '../../app/dashboard_refresh.dart';
 import '../../app/feedtrack_ui.dart';
 import '../../app/theme.dart';
+import '../../models/production_lifecycle_capabilities.dart';
 
 import '../../models/dashboard_summary.dart';
 import '../../models/feed_product.dart';
@@ -483,42 +484,46 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
       );
 
   Widget _buildEntryView() {
+    const lifecycleEnabled = ProductionLifecycleCapabilities.controlledRollout;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const ProductionLifecycleWorkspace(),
 
-        Align(
-          alignment: Alignment.centerLeft,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: AppTheme.seaGreen.withValues(alpha: .12),
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              child: Text(
-                'Feed Category',
-                style: TextStyle(
-                  color: AppTheme.blackForest,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
+        if (!lifecycleEnabled) ...[
+          Align(
+            alignment: Alignment.centerLeft,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: AppTheme.seaGreen.withValues(alpha: .12),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                child: Text(
+                  'Feed Category',
+                  style: TextStyle(
+                    color: AppTheme.blackForest,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ),
           ),
-        ),
 
-        const SizedBox(height: 8),
-        const Text('Legacy production entry'),
-        const SizedBox(height: 8),
+          const SizedBox(height: 8),
+          const Text('Legacy production entry'),
+          const SizedBox(height: 8),
 
-        for (final category in ProductionFeedCategory.values)
-          _FeedNavigationRow(
-            title: category.label,
-            asset: category.animal,
-            onTap: () => _openFeedCategory(category),
-          ),
+          for (final category in ProductionFeedCategory.values)
+            _FeedNavigationRow(
+              title: category.label,
+              asset: category.animal,
+              onTap: () => _openFeedCategory(category),
+            ),
+        ],
 
         const SizedBox(height: 12),
 
@@ -528,6 +533,9 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
   }
 
   void _openFeedCategory(ProductionFeedCategory category) {
+    if (ProductionLifecycleCapabilities.controlledRollout) {
+      return;
+    }
     final feeds = context.read<FeedProvider>();
     final batches = context.read<ProductionBatchProvider>();
     Navigator.of(context).push<void>(
@@ -1382,6 +1390,8 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
                   child: Text(
                     online
                         ? 'Connected to FeedTrack'
+                        : connection == OfflineConnection.unavailable
+                        ? 'FeedTrack is unavailable. Use Synchronize to retry.'
                         : 'You are offline. Some data may be outdated.',
                     style: TextStyle(
                       color: foreground,

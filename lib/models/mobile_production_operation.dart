@@ -6,6 +6,7 @@ import 'mobile_production_requests.dart';
 import 'mobile_production_status.dart';
 import 'mobile_production_timestamp.dart';
 import 'production_quantities.dart';
+import 'mobile_production_conflict_review.dart';
 
 class MobileProductionDelivery {
   MobileProductionDelivery({
@@ -91,6 +92,7 @@ class MobileProductionOperation {
     required Map<String, Object?> immutablePayload,
     this.localEvidence,
     MobileProductionDelivery? delivery,
+    Map<String, Object?>? effectiveReviewEvidence,
   }) : deviceRecordedAt = parseProductionDeviceTimestamp(deviceTimestamp),
        immutablePayload = _frozenObject(immutablePayload),
        delivery = delivery ?? MobileProductionDelivery() {
@@ -105,7 +107,19 @@ class MobileProductionOperation {
         'Invalid production operation identity or sequence.',
       );
     }
+
     _validatePayload();
+
+    effectiveReview = effectiveReviewEvidence == null
+        ? null
+        : MobileProductionConflictReview.parse(effectiveReviewEvidence, this);
+
+    if (effectiveReview != null &&
+        (deliveryStatus != MobileProductionOperationStatus.requiresReview ||
+            effectiveReview!.effectiveReceipt == null ||
+            this.delivery.serverResponse == null)) {
+      throw const FormatException('Invalid effective application evidence.');
+    }
   }
 
   static const serializationVersion = 1;
@@ -121,7 +135,37 @@ class MobileProductionOperation {
   final MobileProductionFormulationSnapshot? localEvidence;
   final MobileProductionDelivery delivery;
 
-  MobileProductionOperationStatus get syncStatus => delivery.status;
+  late final MobileProductionConflictReview? effectiveReview;
+
+  bool get hasEffectiveApplication => effectiveReview?.effectiveReceipt != null;
+
+  MobileProductionOperationStatus get deliveryStatus => delivery.status;
+
+  MobileProductionOperationStatus get syncStatus => hasEffectiveApplication
+      ? MobileProductionOperationStatus.applied
+      : delivery.status;
+
+  Map<String, Object?>? get effectiveServerResponse =>
+      effectiveReview?.effectiveReceipt?.response.envelope ??
+      delivery.serverResponse;
+
+  DateTime? get effectiveServerAppliedAt =>
+      effectiveReview?.effectiveReceipt?.appliedAt ?? delivery.serverAppliedAt;
+
+  MobileProductionOperation withEffectiveReview(
+    MobileProductionConflictReview review,
+  ) => MobileProductionOperation(
+    operationUuid: operationUuid,
+    clientBatchUuid: clientBatchUuid,
+    accountScope: accountScope,
+    sequenceNumber: sequenceNumber,
+    action: action,
+    deviceTimestamp: deviceTimestamp,
+    immutablePayload: immutablePayload,
+    localEvidence: localEvidence,
+    delivery: delivery,
+    effectiveReviewEvidence: review.toJson(),
+  );
 
   MobileProductionOperation withSyncState(MobileProductionDelivery state) =>
       MobileProductionOperation(

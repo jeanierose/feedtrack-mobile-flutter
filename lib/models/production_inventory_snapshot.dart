@@ -78,9 +78,33 @@ class ProductionInventoryReceipt {
     : uuid = _uuid(row['operation_uuid']),
       sequence = _positive(row['sequence_number']),
       action = MobileProductionAction.parse(row['action']),
-      status = row['status'] is String ? row['status']! as String : _invalid() {
+      status = row['status'] is String ? row['status']! as String : _invalid(),
+      originalStatus = row.containsKey('original_status')
+          ? row['original_status'] is String
+                ? row['original_status']! as String
+                : _invalid()
+          : row['status'] is String
+          ? row['status']! as String
+          : _invalid(),
+      resolutionUuid = row['resolution_uuid'] == null
+          ? null
+          : _uuid(row['resolution_uuid']) {
+    const validStatuses = {'applied', 'conflict', 'pending'};
+
     if (sequence > 4 ||
-        !const {'applied', 'conflict', 'pending'}.contains(status)) {
+        !validStatuses.contains(status) ||
+        !validStatuses.contains(originalStatus)) {
+      _invalid();
+    }
+
+    if (resolutionUuid != null) {
+      if (status != 'applied' ||
+          originalStatus != 'conflict' ||
+          sequence != 1 ||
+          action != MobileProductionAction.create) {
+        _invalid();
+      }
+    } else if (status != originalStatus) {
       _invalid();
     }
   }
@@ -89,12 +113,21 @@ class ProductionInventoryReceipt {
   final int sequence;
   final MobileProductionAction action;
   final String status;
+  final String originalStatus;
+  final String? resolutionUuid;
+
+  bool get hasEffectiveApplication =>
+      status == 'applied' &&
+      originalStatus == 'conflict' &&
+      resolutionUuid != null;
 
   _Json _toJson() => {
     'operation_uuid': uuid,
     'sequence_number': sequence,
     'action': action.apiValue,
     'status': status,
+    'original_status': originalStatus,
+    'resolution_uuid': resolutionUuid,
   };
 }
 

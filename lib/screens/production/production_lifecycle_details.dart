@@ -11,6 +11,13 @@ import '../../models/provisional_inventory.dart';
 import '../../providers/mobile_production_provider.dart';
 import '../../providers/provisional_inventory_provider.dart';
 import 'production_results_form.dart';
+
+import 'package:provider/provider.dart';
+
+import '../../models/mobile_production_conflict_review.dart';
+import '../../services/mobile_production_conflict_review_service.dart';
+import '../../providers/auth_provider.dart';
+import 'widgets/production_conflict_review_panel.dart';
 import 'widgets/production_lifecycle_timeline.dart';
 import 'widgets/production_output_summary.dart';
 import 'widgets/production_sync_status_badge.dart';
@@ -59,6 +66,66 @@ class _ProductionLifecycleDetailsState
     setState(() => _error = null);
     await widget.production.refresh();
     _showStatus();
+  }
+
+  Future<void> _onReviewRefreshed(MobileProductionConflictReview review) async {
+    if (!mounted || !_active) return;
+
+    final service = context.read<MobileProductionConflictReviewService>();
+
+    final owner = context.read<AuthProvider>().user;
+    final inventory = widget.inventory;
+
+    // Remove the previous in-memory projection before
+    // presenting the newly recovered production evidence.
+    await widget.production.refresh();
+
+    if (!mounted || !_active) return;
+
+    if (inventory != null) {
+      await inventory.reload();
+    }
+
+    if (!mounted || !_active) return;
+
+    if (review.hasEffectiveReceipt && inventory != null && owner != null) {
+      final token = await service.authorize(owner);
+
+      if (!mounted || !_active) return;
+
+      if (token == null || token.isEmpty) {
+        setState(() {
+          _error = 'Review saved. Sign in to refresh production inventory.';
+        });
+        return;
+      }
+
+      final refreshed = await inventory.download(
+        owner,
+        token,
+        priority: {widget.clientBatchUuid},
+      );
+
+      if (!mounted || !_active) return;
+
+      if (!refreshed) {
+        setState(() {
+          _error =
+              'Review saved, but inventory reconciliation remains pending.';
+        });
+        return;
+      }
+    }
+
+    if (mounted && _active) {
+      setState(() {
+        _error = null;
+        _feedback = review.hasEffectiveReceipt
+            ? 'Effective application evidence recovered. '
+                  'Dependent actions remain restricted.'
+            : 'Management review evidence updated.';
+      });
+    }
   }
 
   Future<void> _confirmAndRecord(MobileProductionAction action) async {
@@ -179,6 +246,25 @@ class _ProductionLifecycleDetailsState
 
   Widget _buildDetails(BuildContext context, MobileProductionBatch batch) {
     final production = widget.production;
+
+    final reviewService = context
+        .watch<MobileProductionConflictReviewService?>();
+
+    final reviewableOperations = production
+        .operationsForBatch(batch.clientBatchUuid)
+        .where(
+          (operation) =>
+              operation.deliveryStatus ==
+                  MobileProductionOperationStatus.requiresReview &&
+              operation.delivery.serverResponse != null &&
+              const {
+                'insufficient_raw_material_stock',
+                'lifecycle_validation_failed',
+                'required_record_unavailable',
+              }.contains(operation.delivery.conflictCode),
+        )
+        .toList(growable: false);
+
     bool allowed(MobileProductionAction action) =>
         !_acting && production.canRecordAction(batch.clientBatchUuid, action);
     final error = _error ?? production.error;
@@ -237,6 +323,34 @@ class _ProductionLifecycleDetailsState
           if (batch.conflictingSequence case final sequence?)
             Text('Conflicting operation $sequence'),
         ]),
+
+        if (reviewService != null)
+          for (final operation in reviewableOperations)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: ProductionConflictReviewPanel(
+                key: ValueKey(
+                  '${operation.accountScope}/'
+                  '${widget.account?.generation}/'
+                  '${operation.operationUuid}',
+                ),
+                operation: operation,
+                service: reviewService,
+                isCurrent: () => mounted && _active,
+                onRefreshed: _onReviewRefreshed,
+              ),
+            ),
+        if (reviewableOperations.any(
+          (operation) => operation.hasEffectiveApplication,
+        ))
+          _section(context, 'Production action restrictions', [
+            const Text(
+              'Management has resolved the original conflict. '
+              'Further production actions remain unavailable '
+              'until synchronization rollout is authorized.',
+            ),
+          ]),
+
         if (production.hasUnconfirmedBatch(batch.clientBatchUuid))
           const Padding(
             padding: EdgeInsets.all(8),
@@ -290,7 +404,13 @@ class _ProductionLifecycleDetailsState
           _section(context, 'Awaiting results', [
             const Text('Record the actual finished output for this batch.'),
             FilledButton(
-              onPressed: _acting || !production.capabilities.canPrepareBatch
+              onPressed:
+                  _acting ||
+                      !production.capabilities.canPrepareBatch ||
+                      batch.requiresReview ||
+                      reviewableOperations.any(
+                        (operation) => operation.hasEffectiveApplication,
+                      )
                   ? null
                   : _openResults,
               child: const Text('Record Results'),

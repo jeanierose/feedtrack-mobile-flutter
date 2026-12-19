@@ -178,16 +178,14 @@ class ProductionPrefetchService {
         final options = await _formulas.getOptions(feed.id);
 
         _ensureAccount(scope, generation);
-        formulations[feed.id] = Map.unmodifiable({
-          for (final option in options) option.id: option.revision,
-        });
+        final saved = <int, String>{};
+        formulations[feed.id] = saved;
 
         if (options.isEmpty) {
           unavailableFeedIds.add(feed.id);
           continue;
         }
 
-        usableFeeds++;
         report(ProductionPrefetchStage.details);
 
         // Cache the default formulation because existing
@@ -210,6 +208,8 @@ class ProductionPrefetchService {
 
           _ensureAccount(scope, generation);
 
+          if (saved.isEmpty) usableFeeds++;
+          saved[option.id] = option.revision;
           downloadedFormulations++;
         }
       } on ApiException catch (error) {

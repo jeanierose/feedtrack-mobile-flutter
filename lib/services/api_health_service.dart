@@ -77,7 +77,7 @@ class ApiHealthService {
           error.type == DioExceptionType.connectionTimeout ||
           error.type == DioExceptionType.sendTimeout) {
         return const ApiHealthResult.failed(
-          'FeedTrack did not answer the availability check in time. Try saving again.',
+          'FeedTrack did not answer the availability check in time. Check the server and try again.',
         );
       }
       return ApiHealthResult.failed(message);

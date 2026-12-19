@@ -97,6 +97,33 @@ class ProvisionalInventoryService {
           server == null ||
           server.lastAppliedSequence <= operations.last.sequenceNumber;
       var createIncluded = false;
+
+      final effectiveCreation =
+          operations.first.effectiveReview?.effectiveReceipt;
+
+      if (effectiveCreation != null) {
+        final creationReceipt = server?.receipts[1];
+
+        final verifiedSnapshot =
+            snapshot != null &&
+            snapshot.complete &&
+            snapshot.coveredBatches.contains(batch.key) &&
+            !snapshot.serverTime.isBefore(effectiveCreation.appliedAt) &&
+            server != null &&
+            server.productionId == effectiveCreation.productionId &&
+            server.lastAppliedSequence >= 1 &&
+            creationReceipt != null &&
+            creationReceipt.uuid == operations.first.operationUuid &&
+            creationReceipt.action == MobileProductionAction.create &&
+            creationReceipt.status == 'applied' &&
+            creationReceipt.hasEffectiveApplication &&
+            creationReceipt.resolutionUuid == effectiveCreation.resolutionUuid;
+
+        if (!verifiedSnapshot) {
+          chainKnown = false;
+        }
+      }
+
       for (final op in operations) {
         final inclusion = chainKnown
             ? _inclusion(server, receiptIds, op)
@@ -198,6 +225,20 @@ class ProvisionalInventoryService {
   ) {
     final row = batch?.receipts[operation.sequenceNumber];
     if (row != null) {
+      if (row.hasEffectiveApplication) {
+        final effective = operation.effectiveReview?.effectiveReceipt;
+
+        if (effective == null ||
+            row.resolutionUuid != effective.resolutionUuid ||
+            batch?.productionId != effective.productionId) {
+          return InventoryInclusion.unknown;
+        }
+      }
+
+      if (operation.hasEffectiveApplication && !row.hasEffectiveApplication) {
+        return InventoryInclusion.unknown;
+      }
+
       return row.uuid == operation.operationUuid &&
               row.action == operation.action &&
               row.status == 'applied'

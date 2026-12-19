@@ -6,6 +6,7 @@ import 'mobile_production_status.dart';
 import 'mobile_production_sync_response.dart';
 import 'mobile_production_timestamp.dart';
 import 'production_quantities.dart';
+import 'mobile_production_conflict_review.dart';
 
 class MobileProductionHistoryPage {
   MobileProductionHistoryPage.parse(Object? body, int requested) {
@@ -103,6 +104,35 @@ class MobileProductionHistoryRecord {
       mapped.add(operation);
     }
     operations = List.unmodifiable(mapped);
+
+    requiresEffectiveReconciliation = operations.any(
+      (operation) => operation.hasEffectiveApplication,
+    );
+
+    if (json.containsKey('requires_effective_reconciliation') &&
+        json['requires_effective_reconciliation'] !=
+            requiresEffectiveReconciliation) {
+      throw invalidProductionResponse;
+    }
+
+    for (final operation in operations) {
+      if (!operation.hasEffectiveApplication) continue;
+
+      final receipt = operation.effectiveReceipt!;
+
+      final data = productionObject(
+        productionObject(receipt['response'])['data'],
+      );
+
+      final central = productionObject(data['production']);
+
+      if (data['client_batch_uuid'] != clientBatchUuid ||
+          central['id'] != production?.id ||
+          central['batch_code'] != production?.batchCode) {
+        throw invalidProductionResponse;
+      }
+    }
+
     final creation = operations.firstOrNull?.payload;
     final summary = json['creation_payload'];
     if (creation == null
@@ -148,6 +178,7 @@ class MobileProductionHistoryRecord {
   late final MobileProductionServerRecord? production;
   late final List<MobileProductionHistoryOperation> operations;
   late final String? conflictMessage;
+  late final bool requiresEffectiveReconciliation;
 
   bool matchesLocal(
     MobileProductionBatch batch,
@@ -162,6 +193,27 @@ class MobileProductionHistoryRecord {
       final operation = local
           .where((item) => item.sequenceNumber == remote.sequence)
           .firstOrNull;
+
+      if (operation != null) {
+        final localReceipt = operation.effectiveReview?.effectiveReceipt;
+
+        if (remote.hasEffectiveApplication || localReceipt != null) {
+          if (!remote.hasEffectiveApplication ||
+              localReceipt == null ||
+              remote.resolutionUuid != localReceipt.resolutionUuid ||
+              !sameReviewJson(
+                remote.effectiveReceipt,
+                operation.effectiveReview!.toJson()['data']
+                        is Map<String, Object?>
+                    ? (operation.effectiveReview!.toJson()['data']
+                          as Map<String, Object?>)['effective_receipt']
+                    : null,
+              )) {
+            return false;
+          }
+        }
+      }
+
       if (operation != null &&
           (operation.operationUuid != remote.uuid ||
               operation.action != remote.action ||
@@ -185,6 +237,50 @@ class MobileProductionHistoryOperation {
     status = productionText(json['status']);
     final code = json['conflict_code'];
     conflictCode = code == null ? null : productionText(code);
+
+    originalStatus = json.containsKey('original_status')
+        ? productionText(json['original_status'])
+        : status;
+
+    originalConflictCode = json.containsKey('original_conflict_code')
+        ? json['original_conflict_code'] == null
+              ? null
+              : productionText(json['original_conflict_code'])
+        : conflictCode;
+
+    effectiveReceipt = json['effective_receipt'] == null
+        ? null
+        : Map<String, Object?>.unmodifiable(
+            productionObject(json['effective_receipt']),
+          );
+
+    if (!const {'pending', 'applied', 'conflict'}.contains(originalStatus)) {
+      throw invalidProductionResponse;
+    }
+
+    if (effectiveReceipt != null) {
+      final receipt = effectiveReceipt!;
+
+      if (status != 'applied' ||
+          originalStatus != 'conflict' ||
+          originalConflictCode != 'insufficient_raw_material_stock' ||
+          json['original_applied_at'] != null ||
+          sequence != 1 ||
+          action != MobileProductionAction.create ||
+          receipt['response_status'] != 201 ||
+          productionId(receipt['revision']) < 2) {
+        throw invalidProductionResponse;
+      }
+
+      resolutionUuid = productionUuid(receipt['resolution_uuid']);
+    } else {
+      if (status != originalStatus || originalConflictCode != conflictCode) {
+        throw invalidProductionResponse;
+      }
+
+      resolutionUuid = null;
+    }
+
     final raw = json['payload'];
     payload = Map.unmodifiable(
       raw is List && raw.isEmpty
@@ -200,6 +296,44 @@ class MobileProductionHistoryOperation {
         (appliedAt != null && appliedAt!.isBefore(serverReceived))) {
       throw invalidProductionResponse;
     }
+
+    if (effectiveReceipt != null) {
+      final receipt = effectiveReceipt!;
+
+      final response = productionObject(receipt['response']);
+
+      final data = productionObject(response['data']);
+
+      final effectiveTime = productionTime(receipt['applied_at']);
+
+      if (response['success'] != true ||
+          data['operation_uuid'] != uuid ||
+          data['sequence_number'] != sequence ||
+          data['action'] != action.apiValue ||
+          data['sync_status'] != 'applied' ||
+          data['next_sequence'] != sequence + 1 ||
+          data['device_recorded_at'] != originalTime ||
+          productionTime(data['server_applied_at']) != effectiveTime ||
+          appliedAt != effectiveTime) {
+        throw invalidProductionResponse;
+      }
+
+      productionUuid(data['client_batch_uuid']);
+
+      final central = MobileProductionServerRecord.fromJson(
+        productionObject(data['production']),
+      );
+
+      if (central.status != MobileProductionStatus.pending ||
+          central.feedId != payload['feed_id'] ||
+          central.formulaId != payload['formula_id'] ||
+          central.revision != payload['formula_version'] ||
+          central.batchDate != payload['batch_date'] ||
+          central.planned != _input(payload['target_quantity'])) {
+        throw invalidProductionResponse;
+      }
+    }
+
     final remarks = payload['remarks'];
     if (remarks != null &&
         (remarks is! String ||
@@ -253,8 +387,16 @@ class MobileProductionHistoryOperation {
   late final DateTime serverReceived;
   late final DateTime? appliedAt;
   late final String status;
+
   late final String? conflictCode;
+  late final String originalStatus;
+  late final String? originalConflictCode;
+  late final ProductionJson? effectiveReceipt;
+  late final String? resolutionUuid;
   late final ProductionJson payload;
+
+  bool get hasEffectiveApplication =>
+      effectiveReceipt != null && resolutionUuid != null;
 }
 
 int _input(Object? value) {

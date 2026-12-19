@@ -19,12 +19,13 @@ class ProductionOfflineProvider extends ChangeNotifier {
   }) : _now = now ?? DateTime.now {
     _reads.onProductionCacheChange = _cacheChanged;
     _reads.verifyOfflineProduction = _verifyFormulation;
+    _reads.verifySelectedProduction = _reads.verifySavedFormulation;
     _reads.store.onSnapshotsCleared = _snapshotsCleared;
   }
 
   final ProductionPrefetchService prefetch;
   final Future<String?> Function(User owner) authorize;
-  final void Function(User owner, String token)? onInventoryRefresh;
+  final FutureOr<void> Function(User owner, String token)? onInventoryRefresh;
   final VoidCallback? onInventoryCleared;
   final DateTime Function() _now;
   OfflineReads get _reads => prefetch.reads;
@@ -34,6 +35,8 @@ class ProductionOfflineProvider extends ChangeNotifier {
       'Connect to FeedTrack and refresh production data.';
   static const _storageFailure =
       'FeedTrack could not verify the saved production data on this device.';
+  static const _inventoryFailure =
+      'FeedTrack could not verify production inventory. Refresh and try again.';
 
   User? _owner;
   int? _generation;
@@ -202,9 +205,19 @@ class ProductionOfflineProvider extends ChangeNotifier {
         },
       );
       if (!_active(scope, generation)) return;
-      final status = result.isReady
+      var inventoryDownloaded = result.inventoryDownloaded;
+      if (inventoryDownloaded) {
+        try {
+          await onInventoryRefresh?.call(owner, token);
+        } on ApiException {
+          inventoryDownloaded = false;
+        }
+      }
+      if (!_active(scope, generation)) return;
+      final complete = result.isComplete && inventoryDownloaded;
+      final status = complete && result.isReady
           ? ProductionOfflineReadinessStatus.ready
-          : result.isComplete
+          : complete
           ? ProductionOfflineReadinessStatus.unavailable
           : result.downloadedFormulations > 0 || result.inventoryDownloaded
           ? ProductionOfflineReadinessStatus.partial
@@ -217,18 +230,20 @@ class ProductionOfflineProvider extends ChangeNotifier {
         downloadedFormulations: result.downloadedFormulations,
         unavailableFeedIds: result.unavailableFeedIds,
         failedFeedIds: result.failedFeedIds,
-        inventoryDownloaded: result.inventoryDownloaded,
-        cacheVerified: result.isComplete,
+        inventoryDownloaded: inventoryDownloaded,
+        cacheVerified: complete,
         lastSuccessfulDownload: previous.lastSuccessfulDownload,
         lastAttemptedDownload: attempt,
         failure: result.cacheWriteFailed
             ? _storageFailure
-            : result.isComplete
+            : result.inventoryDownloaded && !inventoryDownloaded
+            ? _inventoryFailure
+            : complete
             ? null
             : 'Some production data could not be downloaded. Refresh to try again.',
         formulations: result.formulations,
       );
-      if (result.isComplete) {
+      if (complete) {
         final valid = await prefetch.verifySnapshots(next);
         if (!_active(scope, generation)) return;
         next = valid
@@ -250,7 +265,6 @@ class ProductionOfflineProvider extends ChangeNotifier {
                 failure: _storageFailure,
               ),
       );
-      onInventoryRefresh?.call(owner, token);
     } catch (error) {
       if (!_active(scope, generation)) return;
       final failure = error is ApiException
@@ -373,6 +387,21 @@ class ProductionOfflineProvider extends ChangeNotifier {
     return _state?.formulations[feedId]?[formulaId] == revision;
   }
 
+  bool get canFetchLive => _reads.backendReachable;
+
+  Future<void> refreshAllocation() async {
+    final owner = _owner;
+    final refresh = onInventoryRefresh;
+    if (owner == null || refresh == null) return;
+    final scope = OfflineReads.scopeFor(owner);
+    final generation = _reads.generation;
+    final token = await authorize(owner);
+    if (!_active(scope, generation) || token == null || token.isEmpty) {
+      throw const ApiException('Sign in again before creating a batch.');
+    }
+    await refresh(owner, token);
+  }
+
   void _set(ProductionOfflineReadiness value) {
     _state = value;
     notifyListeners();
@@ -388,6 +417,7 @@ class ProductionOfflineProvider extends ChangeNotifier {
     _disposed = true;
     _reads.onProductionCacheChange = null;
     _reads.verifyOfflineProduction = null;
+    _reads.verifySelectedProduction = null;
     _reads.store.onSnapshotsCleared = null;
     super.dispose();
   }

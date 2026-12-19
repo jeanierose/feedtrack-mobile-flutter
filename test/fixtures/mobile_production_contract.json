@@ -1,0 +1,488 @@
+{
+    "contract_version": 1,
+    "creation_request": {
+        "client_batch_uuid": "6577cd4f-a7cd-4d85-8e9e-a9a31c1976cc",
+        "operation_uuid": "166cf5b8-6659-4696-ba26-54624a08133a",
+        "sequence_number": 1,
+        "action": "create",
+        "device_recorded_at": "2026-12-16T10:47:16+00:00",
+        "payload": {
+            "feed_id": 1,
+            "formula_id": 1,
+            "formula_version": "3a81a8bb730e3630310c9e85d83b7bf98a79269ad2b9352d9bd4b91b98fbe45b",
+            "batch_date": "2026-12-16",
+            "target_quantity": "500.000",
+            "remarks": null
+        }
+    },
+    "original_conflict": {
+        "success": false,
+        "code": "insufficient_raw_material_stock",
+        "message": "The production operation requires review before synchronization can continue.",
+        "errors": {
+            "target_quantity": [
+                "Insufficient raw material inventory. sit possimus: 100.000 kg short"
+            ]
+        },
+        "data": {
+            "client_batch_uuid": "6577cd4f-a7cd-4d85-8e9e-a9a31c1976cc",
+            "operation_uuid": "166cf5b8-6659-4696-ba26-54624a08133a",
+            "sequence_number": 1,
+            "action": "create",
+            "sync_status": "conflict",
+            "next_sequence": 1
+        }
+    },
+    "review_before": {
+        "success": true,
+        "data": {
+            "version": 1,
+            "client_batch_uuid": "6577cd4f-a7cd-4d85-8e9e-a9a31c1976cc",
+            "operation_uuid": "166cf5b8-6659-4696-ba26-54624a08133a",
+            "sequence_number": 1,
+            "action": "create",
+            "original_outcome": "conflict",
+            "conflict_code": "insufficient_raw_material_stock",
+            "revision": 1,
+            "review_state": "under_review",
+            "effective_outcome": "no_business_effect_applied",
+            "resolution_uuid": "3690552d-b2a7-4d50-9a6f-9d2028048f8a",
+            "reviewed_at": "2026-12-16T10:57:49+00:00",
+            "original_response_status": 409,
+            "original_response": {
+                "success": false,
+                "code": "insufficient_raw_material_stock",
+                "message": "The production operation requires review before synchronization can continue.",
+                "errors": {
+                    "target_quantity": [
+                        "Insufficient raw material inventory. sit possimus: 100.000 kg short"
+                    ]
+                },
+                "data": {
+                    "client_batch_uuid": "6577cd4f-a7cd-4d85-8e9e-a9a31c1976cc",
+                    "operation_uuid": "166cf5b8-6659-4696-ba26-54624a08133a",
+                    "sequence_number": 1,
+                    "action": "create",
+                    "sync_status": "conflict",
+                    "next_sequence": 1
+                }
+            },
+            "effective_status": "conflict",
+            "effective_receipt": null
+        }
+    },
+    "snapshot_before": {
+        "success": true,
+        "data": {
+            "version": 1,
+            "snapshot_id": "cc75c118-4504-4517-aaec-3acc9080a8b1",
+            "server_time": "2026-12-16T10:57:50+00:00",
+            "user_id": 1,
+            "inventory": [
+                {
+                    "inventory_id": 1,
+                    "item_type": "raw_material",
+                    "raw_material_id": 1,
+                    "feed_id": null,
+                    "unit": "kg",
+                    "physical_stock": "1000.000",
+                    "reserved_stock": "0.000",
+                    "available_stock": "1000.000"
+                },
+                {
+                    "inventory_id": 2,
+                    "item_type": "raw_material",
+                    "raw_material_id": 2,
+                    "feed_id": null,
+                    "unit": "kg",
+                    "physical_stock": "100.000",
+                    "reserved_stock": "0.000",
+                    "available_stock": "100.000"
+                },
+                {
+                    "inventory_id": 3,
+                    "item_type": "feed_product",
+                    "raw_material_id": null,
+                    "feed_id": 1,
+                    "unit": "kg",
+                    "physical_stock": "100.000",
+                    "reserved_stock": "0.000",
+                    "available_stock": "100.000"
+                }
+            ],
+            "reconciliation": {
+                "complete": true,
+                "covered_batches": [
+                    "6577cd4f-a7cd-4d85-8e9e-a9a31c1976cc"
+                ],
+                "batches": [
+                    {
+                        "client_batch_uuid": "6577cd4f-a7cd-4d85-8e9e-a9a31c1976cc",
+                        "production_id": null,
+                        "last_applied_sequence": 0,
+                        "operations": [
+                            {
+                                "sequence_number": 1,
+                                "operation_uuid": "166cf5b8-6659-4696-ba26-54624a08133a",
+                                "action": "create",
+                                "status": "conflict",
+                                "original_status": "conflict",
+                                "resolution_uuid": null
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    },
+    "review_after": {
+        "success": true,
+        "data": {
+            "version": 1,
+            "client_batch_uuid": "6577cd4f-a7cd-4d85-8e9e-a9a31c1976cc",
+            "operation_uuid": "166cf5b8-6659-4696-ba26-54624a08133a",
+            "sequence_number": 1,
+            "action": "create",
+            "original_outcome": "conflict",
+            "conflict_code": "insufficient_raw_material_stock",
+            "revision": 2,
+            "review_state": "resolved",
+            "effective_outcome": "effectively_applied",
+            "resolution_uuid": "1784a64e-4771-49f6-8407-af8f52ca12f6",
+            "reviewed_at": "2026-12-16T10:57:50+00:00",
+            "original_response_status": 409,
+            "original_response": {
+                "success": false,
+                "code": "insufficient_raw_material_stock",
+                "message": "The production operation requires review before synchronization can continue.",
+                "errors": {
+                    "target_quantity": [
+                        "Insufficient raw material inventory. sit possimus: 100.000 kg short"
+                    ]
+                },
+                "data": {
+                    "client_batch_uuid": "6577cd4f-a7cd-4d85-8e9e-a9a31c1976cc",
+                    "operation_uuid": "166cf5b8-6659-4696-ba26-54624a08133a",
+                    "sequence_number": 1,
+                    "action": "create",
+                    "sync_status": "conflict",
+                    "next_sequence": 1
+                }
+            },
+            "effective_status": "applied",
+            "effective_receipt": {
+                "revision": 2,
+                "resolution_uuid": "1784a64e-4771-49f6-8407-af8f52ca12f6",
+                "response_status": 201,
+                "response": {
+                    "success": true,
+                    "data": {
+                        "client_batch_uuid": "6577cd4f-a7cd-4d85-8e9e-a9a31c1976cc",
+                        "operation_uuid": "166cf5b8-6659-4696-ba26-54624a08133a",
+                        "sequence_number": 1,
+                        "action": "create",
+                        "sync_status": "applied",
+                        "next_sequence": 2,
+                        "device_recorded_at": "2026-12-16T10:47:16+00:00",
+                        "server_applied_at": "2026-12-16T10:57:50+00:00",
+                        "production": {
+                            "id": 1,
+                            "batch_code": "20261216CF4-1",
+                            "feed_id": 1,
+                            "formula_id": 1,
+                            "batch_date": "2026-12-16",
+                            "status": "pending",
+                            "target_quantity": "500.00",
+                            "formulated_input_kg": "500.00",
+                            "total_weight": null,
+                            "production_difference_kg": null,
+                            "sacks": null,
+                            "remarks": null,
+                            "formulation_snapshot": {
+                                "reservation_created": true,
+                                "feed_id": 1,
+                                "feed_name": "in aut",
+                                "formula_id": 1,
+                                "formula_name": "in aut",
+                                "formula_version": 1,
+                                "formula_revision": "3a81a8bb730e3630310c9e85d83b7bf98a79269ad2b9352d9bd4b91b98fbe45b",
+                                "base_quantity": "100.00",
+                                "base_unit": "kg",
+                                "planned_quantity": "500.000",
+                                "total_input_kg": "500.000",
+                                "initial_remarks": null,
+                                "ingredients": [
+                                    {
+                                        "raw_material_id": 1,
+                                        "material_name": "odit dolorem",
+                                        "formula_quantity": "60.000",
+                                        "required_quantity": "300.000",
+                                        "unit": "kg",
+                                        "stock_at_creation": "1000.000"
+                                    },
+                                    {
+                                        "raw_material_id": 2,
+                                        "material_name": "sit possimus",
+                                        "formula_quantity": "40.000",
+                                        "required_quantity": "200.000",
+                                        "unit": "kg",
+                                        "stock_at_creation": "1000.000"
+                                    }
+                                ]
+                            },
+                            "started_at": null,
+                            "production_ended_at": null,
+                            "completed_at": null,
+                            "cancelled_at": null,
+                            "cancellation_reason": null,
+                            "materials_deducted_at": null,
+                            "finished_stock_posted_at": null
+                        }
+                    }
+                },
+                "applied_at": "2026-12-16T10:57:50+00:00"
+            }
+        }
+    },
+    "history_after": {
+        "success": true,
+        "data": [
+            {
+                "client_batch_uuid": "6577cd4f-a7cd-4d85-8e9e-a9a31c1976cc",
+                "production_id": 1,
+                "last_applied_sequence": 1,
+                "next_sequence": 2,
+                "sync_status": "applied",
+                "requires_effective_reconciliation": true,
+                "creation_payload": {
+                    "feed_id": 1,
+                    "formula_id": 1,
+                    "formula_version": "3a81a8bb730e3630310c9e85d83b7bf98a79269ad2b9352d9bd4b91b98fbe45b",
+                    "batch_date": "2026-12-16",
+                    "target_quantity": "500.000",
+                    "remarks": null
+                },
+                "created_at": "2026-12-16T10:57:41+00:00",
+                "updated_at": "2026-12-16T10:57:50+00:00",
+                "production": {
+                    "id": 1,
+                    "batch_code": "20261216CF4-1",
+                    "feed_id": 1,
+                    "feed_name": "in aut",
+                    "formula_id": 1,
+                    "batch_date": "2026-12-16",
+                    "status": "pending",
+                    "target_quantity": "500.00",
+                    "formulated_input_kg": "500.00",
+                    "total_weight": null,
+                    "production_difference_kg": null,
+                    "sacks": null,
+                    "remarks": null,
+                    "formulation_snapshot": {
+                        "reservation_created": true,
+                        "feed_id": 1,
+                        "feed_name": "in aut",
+                        "formula_id": 1,
+                        "formula_name": "in aut",
+                        "formula_version": 1,
+                        "formula_revision": "3a81a8bb730e3630310c9e85d83b7bf98a79269ad2b9352d9bd4b91b98fbe45b",
+                        "base_quantity": "100.00",
+                        "base_unit": "kg",
+                        "planned_quantity": "500.000",
+                        "total_input_kg": "500.000",
+                        "initial_remarks": null,
+                        "ingredients": [
+                            {
+                                "raw_material_id": 1,
+                                "material_name": "odit dolorem",
+                                "formula_quantity": "60.000",
+                                "required_quantity": "300.000",
+                                "unit": "kg",
+                                "stock_at_creation": "1000.000"
+                            },
+                            {
+                                "raw_material_id": 2,
+                                "material_name": "sit possimus",
+                                "formula_quantity": "40.000",
+                                "required_quantity": "200.000",
+                                "unit": "kg",
+                                "stock_at_creation": "1000.000"
+                            }
+                        ]
+                    },
+                    "started_at": null,
+                    "production_ended_at": null,
+                    "completed_at": null,
+                    "cancelled_at": null,
+                    "cancellation_reason": null,
+                    "materials_deducted_at": null,
+                    "finished_stock_posted_at": null,
+                    "voided_at": null
+                },
+                "conflict": null,
+                "operations": [
+                    {
+                        "operation_uuid": "166cf5b8-6659-4696-ba26-54624a08133a",
+                        "sequence_number": 1,
+                        "action": "create",
+                        "status": "applied",
+                        "original_status": "conflict",
+                        "effective_receipt": {
+                            "revision": 2,
+                            "resolution_uuid": "1784a64e-4771-49f6-8407-af8f52ca12f6",
+                            "response_status": 201,
+                            "response": {
+                                "success": true,
+                                "data": {
+                                    "client_batch_uuid": "6577cd4f-a7cd-4d85-8e9e-a9a31c1976cc",
+                                    "operation_uuid": "166cf5b8-6659-4696-ba26-54624a08133a",
+                                    "sequence_number": 1,
+                                    "action": "create",
+                                    "sync_status": "applied",
+                                    "next_sequence": 2,
+                                    "device_recorded_at": "2026-12-16T10:47:16+00:00",
+                                    "server_applied_at": "2026-12-16T10:57:50+00:00",
+                                    "production": {
+                                        "id": 1,
+                                        "batch_code": "20261216CF4-1",
+                                        "feed_id": 1,
+                                        "formula_id": 1,
+                                        "batch_date": "2026-12-16",
+                                        "status": "pending",
+                                        "target_quantity": "500.00",
+                                        "formulated_input_kg": "500.00",
+                                        "total_weight": null,
+                                        "production_difference_kg": null,
+                                        "sacks": null,
+                                        "remarks": null,
+                                        "formulation_snapshot": {
+                                            "reservation_created": true,
+                                            "feed_id": 1,
+                                            "feed_name": "in aut",
+                                            "formula_id": 1,
+                                            "formula_name": "in aut",
+                                            "formula_version": 1,
+                                            "formula_revision": "3a81a8bb730e3630310c9e85d83b7bf98a79269ad2b9352d9bd4b91b98fbe45b",
+                                            "base_quantity": "100.00",
+                                            "base_unit": "kg",
+                                            "planned_quantity": "500.000",
+                                            "total_input_kg": "500.000",
+                                            "initial_remarks": null,
+                                            "ingredients": [
+                                                {
+                                                    "raw_material_id": 1,
+                                                    "material_name": "odit dolorem",
+                                                    "formula_quantity": "60.000",
+                                                    "required_quantity": "300.000",
+                                                    "unit": "kg",
+                                                    "stock_at_creation": "1000.000"
+                                                },
+                                                {
+                                                    "raw_material_id": 2,
+                                                    "material_name": "sit possimus",
+                                                    "formula_quantity": "40.000",
+                                                    "required_quantity": "200.000",
+                                                    "unit": "kg",
+                                                    "stock_at_creation": "1000.000"
+                                                }
+                                            ]
+                                        },
+                                        "started_at": null,
+                                        "production_ended_at": null,
+                                        "completed_at": null,
+                                        "cancelled_at": null,
+                                        "cancellation_reason": null,
+                                        "materials_deducted_at": null,
+                                        "finished_stock_posted_at": null
+                                    }
+                                }
+                            },
+                            "applied_at": "2026-12-16T10:57:50+00:00"
+                        },
+                        "payload": {
+                            "feed_id": 1,
+                            "formula_id": 1,
+                            "formula_version": "3a81a8bb730e3630310c9e85d83b7bf98a79269ad2b9352d9bd4b91b98fbe45b",
+                            "batch_date": "2026-12-16",
+                            "target_quantity": "500.000",
+                            "remarks": null
+                        },
+                        "device_recorded_at": "2026-12-16T10:47:16+00:00",
+                        "server_received_at": "2026-12-16T10:57:41+00:00",
+                        "applied_at": "2026-12-16T10:57:50+00:00",
+                        "original_applied_at": null,
+                        "conflict_code": null,
+                        "original_conflict_code": "insufficient_raw_material_stock"
+                    }
+                ]
+            }
+        ],
+        "current_page": 1,
+        "next_page": null,
+        "server_time": "2026-12-16T10:57:50+00:00"
+    },
+    "snapshot_after": {
+        "success": true,
+        "data": {
+            "version": 1,
+            "snapshot_id": "7014afa8-4396-4760-93c8-e282d9205fac",
+            "server_time": "2026-12-16T10:57:50+00:00",
+            "user_id": 1,
+            "inventory": [
+                {
+                    "inventory_id": 1,
+                    "item_type": "raw_material",
+                    "raw_material_id": 1,
+                    "feed_id": null,
+                    "unit": "kg",
+                    "physical_stock": "1000.000",
+                    "reserved_stock": "300.000",
+                    "available_stock": "700.000"
+                },
+                {
+                    "inventory_id": 2,
+                    "item_type": "raw_material",
+                    "raw_material_id": 2,
+                    "feed_id": null,
+                    "unit": "kg",
+                    "physical_stock": "1000.000",
+                    "reserved_stock": "200.000",
+                    "available_stock": "800.000"
+                },
+                {
+                    "inventory_id": 3,
+                    "item_type": "feed_product",
+                    "raw_material_id": null,
+                    "feed_id": 1,
+                    "unit": "kg",
+                    "physical_stock": "100.000",
+                    "reserved_stock": "0.000",
+                    "available_stock": "100.000"
+                }
+            ],
+            "reconciliation": {
+                "complete": true,
+                "covered_batches": [
+                    "6577cd4f-a7cd-4d85-8e9e-a9a31c1976cc"
+                ],
+                "batches": [
+                    {
+                        "client_batch_uuid": "6577cd4f-a7cd-4d85-8e9e-a9a31c1976cc",
+                        "production_id": 1,
+                        "last_applied_sequence": 1,
+                        "operations": [
+                            {
+                                "sequence_number": 1,
+                                "operation_uuid": "166cf5b8-6659-4696-ba26-54624a08133a",
+                                "action": "create",
+                                "status": "applied",
+                                "original_status": "conflict",
+                                "resolution_uuid": "1784a64e-4771-49f6-8407-af8f52ca12f6"
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+}
